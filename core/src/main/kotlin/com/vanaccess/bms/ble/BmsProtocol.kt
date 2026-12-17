@@ -419,9 +419,9 @@ data class BmsBasicInfo(
     val source: String = "",
     /** All MOSFET temperature probes (°C), when the driver knows them. */
     val mosTemperatures: List<Double> = emptyList(),
-    val socPrecise: Double? = null,
-    /** Self-heater active (null = not reported). */
-    val heating: Boolean? = null
+     /** Self-heater active (null = not reported). */
+    val heating: Boolean? = null,
+    val socPrecise: Double? = null
 ) {
     val soh: Int get() = sohReported ?: if (fullCapacity > 0) ((remainCapacity / fullCapacity) * 100).toInt().coerceIn(0, 100) else 0
     val powerWatts: Double get() = BmsProtocol.getPowerWatts(this)
