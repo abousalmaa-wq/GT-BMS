@@ -400,6 +400,7 @@ data class BmsBasicInfo(
     val fullCapacity: Double,      // Ah
     val cycleCount: Int,
     val soc: Int,                  // State of Charge %
+    val socPrecise: Double? = null,
     val cellCount: Int,
     val temperatures: List<Double>, // Celsius
     val chargeFetOn: Boolean,
