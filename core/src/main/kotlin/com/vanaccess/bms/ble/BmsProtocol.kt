@@ -400,7 +400,6 @@ data class BmsBasicInfo(
     val fullCapacity: Double,      // Ah
     val cycleCount: Int,
     val soc: Int,                  // State of Charge %
-    val socPrecise: Double? = null,
     val cellCount: Int,
     val temperatures: List<Double>, // Celsius
     val chargeFetOn: Boolean,
@@ -420,6 +419,7 @@ data class BmsBasicInfo(
     val source: String = "",
     /** All MOSFET temperature probes (°C), when the driver knows them. */
     val mosTemperatures: List<Double> = emptyList(),
+    val socPrecise: Double? = null,
     /** Self-heater active (null = not reported). */
     val heating: Boolean? = null
 ) {
