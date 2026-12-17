@@ -87,6 +87,9 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
     private var lastRemainAh = 0.0
     private var lastPackV = 0.0
     private var lastCurrentA = 0.0
+    private var lastFullAh = 0.0
+    private var lastSoc = 0
+    private var lastSocP = 0.0
     private var lastCells: List<Double> = emptyList()
     private var battery = ""
     /** Cell over-voltage protection limit (V) from the BMS parameters, if known. */
@@ -112,9 +115,10 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
     private var gpsStopAt = 0L
 
     /** Running totals shared by both kinds of session. */
-    private class Acc(val startMs: Long, val socStart: Int, val startMinCell: Double = 0.0) {
+    private class Acc(val startMs: Long, val socStart: Int, val startMinCell: Double = 0.0, val socStartP: Double = socStart.toDouble()) {
         var endMs = startMs
         var socEnd = socStart
+        var socEndP = socStartP
         var ah = 0.0; var wh = 0.0
         var activeS = 0.0
         var maxV = 0.0; var minV = Double.MAX_VALUE
@@ -143,7 +147,7 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
         var gapMs = 0L
 
         fun toJson() = JSONObject().apply {
-            put("start", startMs); put("soc0", socStart); put("cell0", startMinCell); put("end", endMs); put("soc1", socEnd)
+            put("start", startMs); put("soc0", socStart); put("soc0p", socStartP); put("cell0", startMinCell); put("end", endMs); put("soc1", socEnd); put("soc1p", socEndP)
             put("ah", ah); put("wh", wh); put("act", activeS); put("maxV", maxV); if (minV < 1e6) put("minV", minV)
             put("mxC", maxCellV); put("mxI", maxCellIdx); if (minCellV < 1e6) put("mnC", minCellV); put("mnI", minCellIdx)
             put("dmv", maxDeltaMv); put("di", currentAtMaxDelta); put("temp", maxTemp); put("maxI", maxCurrent)
@@ -156,8 +160,8 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
         }
 
         companion object {
-            fun fromJson(o: JSONObject) = Acc(o.getLong("start"), o.getInt("soc0"), o.optDouble("cell0", 0.0)).apply {
-                endMs = o.getLong("end"); socEnd = o.getInt("soc1"); ah = o.getDouble("ah"); wh = o.getDouble("wh"); activeS = o.getDouble("act")
+         fun fromJson(o: JSONObject) = Acc(o.getLong("start"), o.getInt("soc0"), o.optDouble("cell0", 0.0), o.optDouble("soc0p", o.getInt("soc0").toDouble())).apply {
+                endMs = o.getLong("end"); socEnd = o.getInt("soc1"); socEndP = o.optDouble("soc1p", socEnd.toDouble()); ah = o.getDouble("ah"); wh = o.getDouble("wh"); activeS = o.getDouble("act")
                 maxV = o.getDouble("maxV"); minV = o.optDouble("minV", Double.MAX_VALUE)
                 maxCellV = o.getDouble("mxC"); maxCellIdx = o.getInt("mxI"); minCellV = o.optDouble("mnC", Double.MAX_VALUE); minCellIdx = o.getInt("mnI")
                 maxDeltaMv = o.getInt("dmv"); currentAtMaxDelta = o.getDouble("di"); maxTemp = o.getDouble("temp"); maxCurrent = o.getDouble("maxI")
@@ -176,6 +180,9 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
     // ── A running trip or charge survives a crash or a kill ──
 
     private val stateFile = java.io.File(context.filesDir, "active_session.json")
+    private val lastBmsFile = java.io.File(context.filesDir, "last_bms.json")
+    private var lastSnapSaveMs = 0L
+    private var lastSnapRemain = 0.0
     private val disk = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var lastCheckpoint = 0L
 
@@ -253,7 +260,7 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
             dis?.let { finishDischarge(it) }; dis = null; disCandidateSince = 0L
             trip?.let { endTrip(it) }
             gate.reset(); lastChargingMs = 0L; lastLoadMs = 0L; chgBroken = false
-            lastRemainAh = 0.0; lastPackV = 0.0
+            lastRemainAh = 0.0; lastPackV = 0.0; lastFullAh = 0.0; lastSoc = 0; lastSocP = 0.0; lastSnapSaveMs = 0L; lastSnapRemain = 0.0
             rest = null; late = null; lastInfo = null; lastCells = emptyList(); lastSampleMs = 0L
             chargeLearn = ChargeLearn()
             cellOvLimitV = UNKNOWN_OV
@@ -385,19 +392,26 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
             val bat = battery
             Thread { try { store.addLevel(bat, lvl) } catch (_: Exception) {} }.start()
         }
-        val silentMs = if (lastSampleMs == 0L) 0L else now - lastSampleMs
+        if (lastSampleMs == 0L) loadLastBms()
+        val prevSampleMs = lastSampleMs
+        val silentMs = if (prevSampleMs == 0L) 0L else (now - prevSampleMs).coerceAtLeast(0L)
         val dtS = min(silentMs / 1000.0, MAX_DT_S)
         val remainBefore = lastRemainAh; val packBefore = lastPackV; val currentBefore = lastCurrentA
+        val fullBefore = lastFullAh; val socBefore = lastSoc; val socPBefore = lastSocP
         lastSampleMs = now
         lastInfo = info
         lastRemainAh = info.remainCapacity; lastPackV = info.packVoltage; lastCurrentA = info.current
-        late?.let { completeLate(it, info, now) }
+        lastFullAh = info.fullCapacity; lastSoc = info.soc; lastSocP = info.socPrecise ?: info.soc.toDouble()
+        saveLastBms(now, info)
+        var gapHandled = false
+        late?.let { if (completeLate(it, info, now)) gapHandled = true }
         if (silentMs > MAX_DT_S * 1000) trip?.let { t ->
             // Back after a gap: add what the BMS counted meanwhile, minus the part accumulate() adds
             val ah = TripGap.missingAh(remainBefore, info.remainCapacity, info.fullCapacity) -
                 max(0.0, -info.current) * dtS / 3600.0
             if (ah > 0) { t.ah += ah; t.wh += ah * (packBefore + info.packVoltage) / 2 }
             t.gapMs += silentMs
+            gapHandled = true
         }
         val i = info.current
         val k = scale(info.fullCapacity)
@@ -409,14 +423,16 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
         if (silentMs > MAX_DT_S * 1000) chg?.let { c ->
             if (info.remainCapacity < remainBefore - 0.15) {          // used meanwhile: that charge was over
                 finishCharge(c); chg = null; chgCandidateSince = 0L
-            } else {
+            } else if (chgQuietSince == 0L || i > CHG_END_A * k) {
                 val ah = TripGap.chargedAh(remainBefore, info.remainCapacity, currentBefore, silentMs / 1000.0) -
                     max(0.0, i) * dtS / 3600.0
                 if (ah > 0) { c.ah += ah; c.wh += ah * (packBefore + info.packVoltage) / 2 }
                 c.endMs = now; c.gapMs += silentMs; chgQuietSince = 0L
+                gapHandled = true
                 log("charge continues after ${silentMs / 1000}s of silence")
             }
         }
+        if (dis != null) gapHandled = true
         // Regenerative braking is no charge
         val vehicle = prefs.vehicle.mobile
         if (i < -TRIP_START_A * k) { lastLoadMs = now; if (vehicle) { chgBroken = chg != null; lastChargingMs = 0L } }
@@ -424,13 +440,16 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
             vehicle && (trip != null || now - lastLoadMs < RIDDEN_MS), fix?.speedKmh)
         if (gate.since == 0L || gate.since == now) { backAh = 0.0; backWh = 0.0 }
         if (charger) chgBroken = false
+        if (!gapHandled && silentMs >= 60_000L && prevSampleMs > 0L) {
+            detectOffline(prevSampleMs, now, silentMs, remainBefore, fullBefore, packBefore, socBefore, socPBefore, info, k, dtS)
+        }
         if (chg == null) {
             chgBroken = false
             if (gate.since != 0L) {
                 chgCandidateSince = gate.since
                 if (charger) {
                     trip?.let { endTrip(it) }          // arrived and plugged in
-                    chg = Acc(chgCandidateSince, info.soc, lastCells.minOrNull() ?: 0.0).apply {
+                    chg = Acc(chgCandidateSince, info.soc, lastCells.minOrNull() ?: 0.0, info.socPrecise ?: info.soc.toDouble()).apply {
                         watch = ChargeWatch(startMs, info.soc, info.remainCapacity); remainStart = info.remainCapacity
                     }
                     chargeWatch = chg?.watch; chgQuietSince = 0L; rest = null
@@ -458,11 +477,11 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
                     onChargeEnd()
                     c.stop = c.watch?.stopped(now, info.soc, info.remainCapacity, info.fullCapacity,
                         info.chargeFetOn, info.protectionFlags.map { it.name }, cellOvLimitV)
-                    c.stop?.let { r -> if (c.activeS >= 180) { log("charge stopped ${r.reason} ${r.socBefore}/${r.socShown}%"); onChargeStop?.invoke(r) } }
+                    c.stop?.let { r -> if (c.activeS + c.gapMs / 1000.0 >= 180) { log("charge stopped ${r.reason} ${r.socBefore}/${r.socShown}%"); onChargeStop?.invoke(r) } }
                     if (c.stop?.reason == ChargeWatch.Stop.PROTECTION) c.endedByProtection = true
                 }
                 if (!info.chargeFetOn && c.maxCellV >= cellOvLimitV - 0.01) c.endedByProtection = true
-                if (now - chgQuietSince >= 120_000) { c.socEnd = info.soc; finishCharge(c); chg = null; chgCandidateSince = 0L }
+                if (now - chgQuietSince >= 120_000) { c.socEnd = info.soc; c.socEndP = info.socPrecise ?: info.soc.toDouble(); finishCharge(c); chg = null; chgCandidateSince = 0L }
             }
             if (chg != null) activeCharge.value = ChargeLive(c.startMs, c.socStart, c.ah, c.wh, c.stop != null)
         }
@@ -471,7 +490,7 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
         if (prefs.vehicle.mobile) {
             val on = standby.update(now, i, fix?.speedKmh, TRIP_START_A * k)
             if (on) {
-                val s = sb ?: Acc(standby.onSince, info.soc).also { a ->
+                val s = sb ?: Acc(standby.onSince, info.soc, socStartP = info.socPrecise ?: info.soc.toDouble()).also { a ->
                     // the minute it took to be sure
                     val sec = (now - standby.onSince) / 1000.0
                     a.ah += standby.amps * sec / 3600; a.wh += standby.amps * info.packVoltage * sec / 3600; a.activeS += sec
@@ -504,7 +523,7 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
                     updateWakeLock()
                 }
                 if (now - tripCandidateSince >= 10_000) {
-                    trip = Acc(tripCandidateSince, info.soc); tripIdleSince = 0L; lastTripActiveMs = now
+                    trip = Acc(tripCandidateSince, info.soc, socStartP = info.socPrecise ?: info.soc.toDouble()); tripIdleSince = 0L; lastTripActiveMs = now
                     lastRidingMs = now; ridingAtLossMs = now
                     // Riding off ends the charge at once: braking must not continue it
                     chg?.let { c ->
@@ -548,7 +567,7 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
         if (dis == null) {
             if (i < -DIS_START_A) {
                 if (disCandidateSince == 0L) disCandidateSince = now
-                if (now - disCandidateSince >= 60_000) { dis = Acc(disCandidateSince, info.soc); disQuietSince = 0L }
+                if (now - disCandidateSince >= 60_000) { dis = Acc(disCandidateSince, info.soc, socStartP = info.socPrecise ?: info.soc.toDouble()); disQuietSince = 0L }
             } else disCandidateSince = 0L
         }
         dis?.let { d ->
@@ -592,7 +611,7 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
         // current) reduces the energy used instead of adding to it.
         val iDir = if (charging) info.current else -info.current
         a.endMs = now
-        a.socEnd = info.soc
+        a.socEnd = info.soc; a.socEndP = info.socPrecise ?: info.soc.toDouble()
         a.ah += iDir * dtS / 3600.0
         a.wh += iDir * info.packVoltage * dtS / 3600.0
         a.activeS += dtS
@@ -691,7 +710,7 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
     // ── Saving ──
 
     private fun common(a: Acc) = JSONObject().apply {
-        put("soc_start", a.socStart); put("soc_end", a.socEnd)
+        put("soc_start", a.socStart); put("soc_end", a.socEnd); put("soc_start_p", a.socStartP); put("soc_end_p", a.socEndP)
         put("ah", a.ah); put("wh", a.wh); put("active_s", a.activeS)
         put("max_v", a.maxV); put("min_v", if (a.minV == Double.MAX_VALUE) 0.0 else a.minV)
         put("max_cell_v", a.maxCellV); put("max_cell_idx", a.maxCellIdx)
@@ -706,7 +725,7 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
         onChargeEnd()
         activeCharge.value = null
         chargeWatch = null
-        if (c.activeS < 180 || c.ah < 0.05) return
+        if ((c.activeS + c.gapMs / 1000.0 < 180 && c.ah < 0.20) || c.ah < 0.05) return
         val stop = c.stop ?: c.watch?.lost()
         val data = common(c).apply {
             // Over the whole charge: Ah counted during Bluetooth gaps belong to their time too
@@ -776,20 +795,166 @@ class SessionRecorder(private val context: Context, private val prefs: AppPrefer
     }
 
     /** The battery answered again after a trip that ended in silence: complete its energy. */
-    private fun completeLate(l: Late, info: BmsBasicInfo, now: Long) {
+    private fun completeLate(l: Late, info: BmsBasicInfo, now: Long): Boolean {
         late = null
-        if (l.session.battery != battery || now - l.session.endMs > LATE_ENERGY_MS) return
+        if (l.session.battery != battery || now - l.session.endMs > LATE_ENERGY_MS) return false
         // Nothing drawn meanwhile (walked off with the phone): the report was complete after all
-        if (!TripGap.known(l.remainAh, info.remainCapacity, info.fullCapacity)) return
+        if (!TripGap.known(l.remainAh, info.remainCapacity, info.fullCapacity)) return false
         val ah = TripGap.missingAh(l.remainAh, info.remainCapacity, info.fullCapacity)
         val d = l.session.data; val t = l.acc
         val totalAh = t.ah + ah; val totalWh = t.wh + ah * (l.packV + info.packVoltage) / 2
-        d.put("ah", totalAh).put("wh", totalWh).put("soc_end", info.soc).put("energy_partial", false).remove("energy_km")
+        d.put("ah", totalAh).put("wh", totalWh).put("soc_end", info.soc).put("soc_end_p", info.socPrecise ?: info.soc.toDouble()).put("energy_partial", false).remove("energy_km")
         if (t.distanceKm >= 0.1) d.put("wh_per_km", totalWh / t.distanceKm).put("ah_per_km", totalAh / t.distanceKm)
         Thread {
             try { store.updateData(l.session.id, d) } catch (_: Exception) {}
             main.post { savedCount.value = (savedCount.value ?: 0) + 1 }
         }.start()
+        return true
+    }
+
+    private fun loadLastBms() {
+        if (!lastBmsFile.exists()) return
+        runCatching {
+            val o = JSONObject(lastBmsFile.readText())
+            val bat = battery.ifBlank { prefs.selectedDeviceAddress ?: "" }
+            if (o.optString("battery") != bat) return
+            val t = o.optLong("t", 0L)
+            if (t <= 0L) return
+            lastSampleMs = t
+            lastRemainAh = o.optDouble("remain", 0.0)
+            lastFullAh = o.optDouble("full", 0.0)
+            lastPackV = o.optDouble("pack", 0.0)
+            lastSoc = o.optInt("soc", 0)
+            lastSocP = o.optDouble("socP", lastSoc.toDouble())
+            lastCurrentA = o.optDouble("cur", 0.0)
+        }
+    }
+
+    private fun saveLastBms(now: Long, info: BmsBasicInfo) {
+        if (info.fullCapacity <= 0.0 || info.packVoltage <= 0.0) return
+        if (now - lastSnapSaveMs < 30_000L && abs(info.remainCapacity - lastSnapRemain) < 0.05) return
+        lastSnapSaveMs = now
+        lastSnapRemain = info.remainCapacity
+        val bat = battery.ifBlank { prefs.selectedDeviceAddress ?: "" }
+        val json = JSONObject()
+            .put("battery", bat)
+            .put("t", now)
+            .put("remain", info.remainCapacity)
+            .put("full", info.fullCapacity)
+            .put("pack", info.packVoltage)
+            .put("soc", info.soc)
+            .put("socP", info.socPrecise ?: info.soc.toDouble())
+            .put("cur", info.current)
+            .toString()
+        disk.execute {
+            runCatching {
+                val tmp = java.io.File(lastBmsFile.path + ".tmp")
+                tmp.writeText(json)
+                if (!tmp.renameTo(lastBmsFile)) { lastBmsFile.delete(); tmp.renameTo(lastBmsFile) }
+            }
+        }
+    }
+
+    private fun detectOffline(
+        prevMs: Long, now: Long, silentMs: Long,
+        remainBefore: Double, fullBefore: Double, packBefore: Double,
+        socBefore: Int, socPBefore: Double,
+        info: BmsBasicInfo, k: Double, dtS: Double
+    ) {
+        if (remainBefore <= 0.0 || info.remainCapacity <= 0.0 || info.packVoltage <= 0.0) return
+        val capAh = when {
+            info.fullCapacity > 0.0 -> info.fullCapacity
+            fullBefore > 0.0 -> fullBefore
+            else -> 30.0
+        }
+        val deltaAh = info.remainCapacity - remainBefore
+        if (abs(deltaAh) > capAh * 1.05) return
+        val avgV = if (packBefore > 0.0) (packBefore + info.packVoltage) / 2.0 else info.packVoltage
+        val socNowP = info.socPrecise ?: info.soc.toDouble()
+
+        // 1. Offline charge (+0.20 Ah or more)
+        if (deltaAh >= 0.20 && chg == null) {
+            if (info.current > CHG_START_A * k) {
+                val preAh = (deltaAh - max(0.0, info.current) * dtS / 3600.0).coerceAtLeast(0.0)
+                chg = Acc(prevMs, socBefore, lastCells.minOrNull() ?: 0.0, socPBefore).apply {
+                    ah = preAh
+                    wh = preAh * avgV
+                    gapMs = silentMs
+                    endMs = now
+                    socEnd = info.soc
+                    socEndP = socNowP
+                    maxV = max(packBefore, info.packVoltage)
+                    minV = if (packBefore > 0.0) min(packBefore, info.packVoltage) else info.packVoltage
+                    watch = ChargeWatch(prevMs, socBefore, remainBefore)
+                    remainStart = remainBefore
+                }
+                chargeWatch = chg?.watch
+                chgQuietSince = 0L
+                rest = null
+                updateWakeLock()
+                lastPlanMs = 0L
+                onChargeBegin()
+                log("offline charge merged (+${"%.2f".format(java.util.Locale.US, deltaAh)} Ah)")
+            } else {
+                val estMs = if (silentMs <= 3_600_000L) silentMs
+                    else ((deltaAh / 5.0) * 3_600_000.0).toLong().coerceIn(60_000L, silentMs)
+                val c = Acc(now - estMs, socBefore, lastCells.minOrNull() ?: 0.0, socPBefore).apply {
+                    endMs = now
+                    socEnd = info.soc
+                    socEndP = socNowP
+                    ah = deltaAh
+                    wh = deltaAh * avgV
+                    maxV = max(packBefore, info.packVoltage)
+                    minV = if (packBefore > 0.0) min(packBefore, info.packVoltage) else info.packVoltage
+                    balancingSeen = info.balanceBits != 0L
+                    gapMs = silentMs
+                }
+                val data = common(c).apply {
+                    put("avg_current", 0.0)
+                    put("balancing_seen", c.balancingSeen)
+                    put("ended_by_protection", false)
+                    put("cell_ov_limit", cellOvLimitV)
+                    put("reached_full", info.soc >= 99)
+                    put("gap_s", silentMs / 1000)
+                    put("offline", true)
+                }
+                save(Session.TYPE_CHARGE, c, data)
+                log("offline charge saved (+${"%.2f".format(java.util.Locale.US, deltaAh)} Ah)")
+            }
+            return
+        }
+
+        // 2. Offline consumption (riding) minus BMS idle drain (2.5% / 24h)
+        val dropAh = -deltaAh
+        val hours = silentMs / 3_600_000.0
+        val idleAh = capAh * 0.025 * (hours / 24.0)
+        if (dropAh > idleAh + 0.20) {
+            val rideAh = dropAh - idleAh
+            val rideWh = rideAh * avgV
+            val estMs = if (silentMs <= 3_600_000L) silentMs
+                else ((rideAh / 10.0) * 3_600_000.0).toLong().coerceIn(60_000L, silentMs)
+            val d = Acc(now - estMs, socBefore, lastCells.minOrNull() ?: 0.0, socPBefore).apply {
+                endMs = now
+                socEnd = info.soc
+                socEndP = socNowP
+                ah = rideAh
+                wh = rideWh
+                maxV = max(packBefore, info.packVoltage)
+                minV = if (packBefore > 0.0) min(packBefore, info.packVoltage) else info.packVoltage
+                gapMs = silentMs
+            }
+            val data = common(d).apply {
+                put("avg_current", 0.0)
+                put("avg_power", 0.0)
+                put("gap_s", silentMs / 1000)
+                put("offline", true)
+                put("idle_ah", idleAh)
+                put("idle_wh", idleAh * avgV)
+                put("raw_drop_ah", dropAh)
+            }
+            save(Session.TYPE_DISCHARGE, d, data)
+            log("offline discharge saved (-${"%.2f".format(java.util.Locale.US, rideAh)} Ah, idle ${"%.2f".format(java.util.Locale.US, idleAh)} Ah)")
+        }
     }
 
     private fun save(type: String, a: Acc, data: JSONObject, then: ((Session) -> Unit)? = null) {
