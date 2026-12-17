@@ -1710,6 +1710,14 @@
                 android:orientation="vertical"
                 android:padding="16dp">
 
+                <!-- Automatic encrypted backups, drawn in code -->
+                <LinearLayout
+                    android:id="@+id/box_auto_backup"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:orientation="vertical"
+                    android:layout_marginBottom="20dp" />
+
                 <TextView
                     android:text="@string/lbl_import_export"
                     android:textColor="@color/text_primary"

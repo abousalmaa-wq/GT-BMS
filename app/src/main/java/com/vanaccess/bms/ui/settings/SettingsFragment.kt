@@ -69,15 +69,18 @@ class SettingsFragment : Fragment() {
 
     private val fullRestoreLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@registerForActivityResult
-        AD.show(requireContext(), getString(R.string.backup_restore_q), message = getString(R.string.backup_restore_msg),
-            buttons = listOf(
-                AD.Btn(getString(R.string.btn_cancel), AD.GREEN),
-                AD.Btn(getString(R.string.backup_full_import), AD.RED) {
-                    val app = requireContext().applicationContext
-                    runBackup(restartAfter = true) { com.vanaccess.bms.data.Backup.import(app, uri) }
-                },
-            ))
+        val app = requireContext().applicationContext
+        backups.openAndRestore { com.vanaccess.bms.data.Backup.read(app, uri) }
     }
+
+    /** Where the automatic backups go. */
+    private val backupFolderLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> if (uri != null) backups.setFolder(uri) }
+
+    private val backups: AutoBackupUi by lazy { AutoBackupUi(this, { _binding?.boxAutoBackup }, { backupFolderLauncher.launch(null) },
+        { zip -> val app = requireContext().applicationContext
+            AD.show(requireContext(), getString(R.string.backup_restore_q), message = getString(R.string.backup_restore_msg), buttons = listOf(
+                AD.Btn(getString(R.string.btn_cancel), AD.GREEN),
+                AD.Btn(getString(R.string.backup_full_import), AD.RED) { runBackup(restartAfter = true) { com.vanaccess.bms.data.Backup.restore(app, zip) } })) }) }
 
     /** Run a backup/restore off the main thread and report the result. */
     private fun runBackup(restartAfter: Boolean = false, work: () -> Unit) {
@@ -301,6 +304,7 @@ class SettingsFragment : Fragment() {
     private fun showSection(key: String?) {
         if (_binding == null) return
         if (key == "security") renderSecurity()
+        if (key == "backup") backups.render()
         if (key == "charger") renderCharger()
         openSection = key
         val sec = sections.firstOrNull { it.key == key }
@@ -648,8 +652,8 @@ class SettingsFragment : Fragment() {
         when (com.vanaccess.bms.lock.Bio.state(ctx)) {
             "ok" -> switch(R.string.lock_bio, R.string.lock_bio_sub, AppLock.bio(ctx)) { on ->
                 if (!on) AppLock.setBio(ctx, false)
-                else com.vanaccess.bms.lock.Bio.ask(act, true, getString(R.string.lock_bio), getString(R.string.lock_bio_touch), getString(R.string.btn_cancel)) { r ->
-                    AppLock.setBio(ctx, r == "ok"); if (_binding != null) renderSecurity()
+                else com.vanaccess.bms.lock.LockPad.enrol(act) { ok ->
+                    AppLock.setBio(ctx, ok); if (_binding != null) renderSecurity()
                 }
             }
             "none" -> text(getString(R.string.lock_bio_none), 12f, "#9BA3B8", top = 8)

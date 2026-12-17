@@ -41,6 +41,8 @@ object Tr {
         "srcCharge" to listOf("محاكاة شحن", "Simulate a charge", "Simuler une charge"),
         "import" to listOf("استيراد نسخة الهاتف", "Import phone backup", "Importer la sauvegarde du téléphone"),
         "imported" to listOf("أُضيف %d تقريراً من الهاتف", "%d reports added from the phone", "%d rapports ajoutés depuis le téléphone"),
+        "importPassword" to listOf("كلمة مرور النسخة المشفّرة", "Password of the encrypted backup", "Mot de passe de la sauvegarde chiffrée"),
+        "importWrong" to listOf("كلمة المرور خاطئة أو الملف تالف", "Wrong password, or a damaged file", "Mot de passe incorrect, ou fichier endommagé"),
         "importFail" to listOf("ليست نسخة GT-BMS احتياطية", "Not a GT-BMS backup", "Ce n\u2019est pas une sauvegarde GT-BMS"),
         "charge" to listOf("الشحن", "Charging", "Charge"),
         "target" to listOf("منبّه الاكتمال عند", "Full-charge alarm at", "Alarme de fin à"),

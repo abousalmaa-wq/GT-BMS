@@ -23,8 +23,6 @@ class LockActivity : AppCompatActivity() {
         fun recover(a: Activity) { a.startActivity(Intent(a, LockActivity::class.java).putExtra(RECOVER, true)) }
     }
 
-    private var pad: LockPad? = null
-    private var asked = false
     private val recovering get() = intent.getBooleanExtra(RECOVER, false)
 
     private val phoneLock = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
@@ -37,7 +35,6 @@ class LockActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        asked = savedInstanceState?.getBoolean("asked") ?: false
         applyPrivacy(this)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() { if (recovering) finish() else moveTaskToBack(true) }
@@ -45,26 +42,26 @@ class LockActivity : AppCompatActivity() {
         if (recovering) { if (savedInstanceState == null) askPhone(); return }
         val dp = resources.displayMetrics.density
         val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
             setPadding((32 * dp).toInt(), (32 * dp).toInt(), (32 * dp).toInt(), (32 * dp).toInt())
         }
+        // Equal spaces above and below keep the pattern in the middle, the fingerprint at the foot of the screen
+        fun space() = box.addView(android.view.View(this), LinearLayout.LayoutParams(1, 0, 1f))
+        space()
         box.addView(android.widget.ImageView(this).apply { setImageResource(R.mipmap.ic_launcher) }, LinearLayout.LayoutParams((76 * dp).toInt(), (76 * dp).toInt()))
         box.addView(LockPad.label(this, getString(R.string.app_name), 22f, "#FFFFFF", bold = true).apply { setPadding(0, (8 * dp).toInt(), 0, (14 * dp).toInt()) })
-        pad = LockPad(this, { close() }, { askPhone() }).also {
-            box.addView(it, LinearLayout.LayoutParams(minOf((340 * dp).toInt(), resources.displayMetrics.widthPixels - (64 * dp).toInt()), -2)) }
+        val foot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, (20 * dp).toInt(), 0, 0) }
+        box.addView(LockPad(this, { close() }, { askPhone() }, foot), LinearLayout.LayoutParams(minOf((340 * dp).toInt(), resources.displayMetrics.widthPixels - (64 * dp).toInt()), -2))
+        space()
+        box.addView(foot, LinearLayout.LayoutParams(-1, -2))
         setContentView(ScrollView(this).apply { isFillViewport = true; setBackgroundColor(Color.parseColor("#12141C")); addView(box) })
     }
 
     override fun onResume() {
         super.onResume()
         if (recovering) return
-        if (!AppLock.mustUnlock(this)) return close()
-        if (!asked) { asked = true; pad?.bio() }
+        if (!AppLock.mustUnlock(this)) close()
     }
-
-    /** Asked again by itself only when the app comes back, not after "use the password". */
-    override fun onStop() { super.onStop(); if (!isChangingConfigurations) asked = false }
-    override fun onSaveInstanceState(o: Bundle) { super.onSaveInstanceState(o); o.putBoolean("asked", asked) }
 
     private fun close() {
         finish()

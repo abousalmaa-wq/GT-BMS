@@ -162,6 +162,27 @@ class AppPreferences(context: Context) {
         get() = prefs.getFloat(k("consumption_wh_km"), 0f)
         set(value) = prefs.edit().putFloat(k("consumption_wh_km"), value).apply()
 
+    /** Last question of "Will I make it?". */
+    var reachKm: Float
+        get() = prefs.getFloat(k("reach_km"), 0f)
+        set(value) = prefs.edit().putFloat(k("reach_km"), value).apply()
+    var reachBack: Boolean
+        get() = prefs.getBoolean(k("reach_back"), false)
+        set(value) = prefs.edit().putBoolean(k("reach_back"), value).apply()
+    var reachHard: Boolean
+        get() = prefs.getBoolean(k("reach_hard"), false)
+        set(value) = prefs.edit().putBoolean(k("reach_hard"), value).apply()
+
+    /** The maintenance book of one battery's vehicle (core Maintenance); null until it is first opened. */
+    fun maintenance(address: String?): com.vanaccess.bms.reports.Maintenance.Book? =
+        com.vanaccess.bms.reports.Maintenance.parse(prefs.getString("maintenance@" + (address ?: ""), null))
+    fun setMaintenance(address: String?, b: com.vanaccess.bms.reports.Maintenance.Book) =
+        prefs.edit().putString("maintenance@" + (address ?: ""), com.vanaccess.bms.reports.Maintenance.toJson(b)).apply()
+
+    /** What another saved battery powers, without selecting it. */
+    fun vehicleOf(address: String?): VehicleProfile =
+        VehicleProfile.byId(if (address.isNullOrBlank()) vehicleType else prefs.getString("vehicle_type@$address", null) ?: VehicleProfile.STORAGE)
+
     /** Highest average cell voltage seen, and the chemistry recognised from the cells (reports.BatteryModel). */
     var cellSeenMax: Float
         get() = prefs.getFloat(k("cell_seen_max"), 0f)

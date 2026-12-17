@@ -234,7 +234,7 @@ class BatteryScreen(
     }
 
     private fun showPage(p: Page) {
-        updateKeepScreenOn(p)
+        updateKeepScreenOn(p); livePage = p == Page.LIVE; watchSatellites()
         b.pageLive.visibility = if (p == Page.LIVE) View.VISIBLE else View.GONE
         b.pageCells.visibility = if (p == Page.CELLS) View.VISIBLE else View.GONE
         b.pageInfo.visibility = if (p == Page.INFO) View.VISIBLE else View.GONE
@@ -327,6 +327,7 @@ class BatteryScreen(
 
     private fun observe() {
         val owner = fragment.viewLifecycleOwner
+        BleService.connectionState.observe(owner) { updateHeader(); setupBatterySwitcher(); watchSatellites() }
         BleService.connectionState.observe(owner) { updateHeader(); setupBatterySwitcher(); lastInfo?.let { renderLive(it) } }
         BleService.signalDbm.observe(owner) { updateHeader(); showSignal() }
         BleService.cellStats.observe(owner) { renderCellTrend(it) }
@@ -337,9 +338,10 @@ class BatteryScreen(
         }
         handler.post(ticker)
         owner.lifecycle.addObserver(object : androidx.lifecycle.DefaultLifecycleObserver {
-            override fun onResume(o: androidx.lifecycle.LifecycleOwner) { updateGpsWarning() }
+            override fun onResume(o: androidx.lifecycle.LifecycleOwner) { inFront = true; updateGpsWarning(); watchSatellites() }
+            override fun onPause(o: androidx.lifecycle.LifecycleOwner) { inFront = false; watchSatellites() }
             override fun onDestroy(o: androidx.lifecycle.LifecycleOwner) {
-                handler.removeCallbacks(ticker)
+                handler.removeCallbacks(ticker); satellites.stop()
                 fragment.activity?.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             }
         })
@@ -390,6 +392,8 @@ class BatteryScreen(
         }
     }
 
+    private val signalDot = SignalDot(dp)
+
     private fun updateHeader() {
         val state = BleService.connectionState.value ?: BleService.ConnectionState.DISCONNECTED
         val (txt, col) = when (state) {
@@ -404,8 +408,16 @@ class BatteryScreen(
         // While the battery is out of reach, say how old the shown data is
         val age = BleService.lastDataMs.takeIf { !connected && it > 0 }?.let { lastUpdateText(it) }
         b.tvConnLine.textDirection = com.vanaccess.bms.ui.Fmt.dir(ctx)
-        val signal = BleService.signalDbm.value?.takeIf { connected }?.let { "$it dBm" }
-        b.tvConnLine.text = "● " + com.vanaccess.bms.text.Bidi.join(ctx.getString(txt), driver, signal, age)
+        // The strength as strokes over the dot; the figure is in Info
+        val dbm = BleService.signalDbm.value?.takeIf { connected }
+        if (b.tvConnLine.compoundDrawablesRelative[0] !== signalDot) {
+            b.tvConnLine.compoundDrawablePadding = (6 * dp).toInt()
+            b.tvConnLine.setCompoundDrawablesRelativeWithIntrinsicBounds(signalDot, null, null, null)
+        }
+        signalDot.set(col, dbm?.let { SignalDot.bars(it) })
+        b.tvConnLine.text = com.vanaccess.bms.text.Bidi.join(ctx.getString(txt), driver, age)
+        b.tvConnLine.contentDescription = com.vanaccess.bms.text.Bidi.join(ctx.getString(txt), driver,
+            dbm?.let { ctx.getString(R.string.info_signal) + " " + ctx.getString(com.vanaccess.bms.ui.Fmt.signal(it).first) }, age)
         b.tvConnLine.setTextColor(col)
         // Keep the UI bright even while offline / reconnecting
         b.liveContent.alpha = 1f
@@ -428,14 +440,9 @@ class BatteryScreen(
     // View.removeCallbacks then no longer reaches the main queue (this stopped the app 30 s after leaving it)
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private val ticker = object : Runnable {
-        override fun run() {
-            updateHeader()
-            updateGpsWarning()
-            if (BleService.connectionState.value != BleService.ConnectionState.CONNECTED) {
-                lastInfo?.let { renderLive(it) }
-            }
-            handler.postDelayed(this, 30_000L)
-        }
+        override fun run() { updateHeader(); updateGpsWarning(); watchSatellites(); handler.postDelayed(this, 30_000L) }
+        
+            
     }
 
     // ── Live ─────────────────────────────────────────────────────────────────
@@ -649,7 +656,85 @@ class BatteryScreen(
         // Tap the range tile for how it is calculated, with the live numbers
         (metricViews["r"]?.parent?.parent as? View)?.setOnClickListener { showRangeInfo() }
         val sp = com.vanaccess.bms.reports.SessionRecorder.liveSpeedKmh.value
-        metric(b.gridMetrics, "s", R.string.m_speed, sp?.let { fmt("%.0f km/h", it) } ?: "—")
+        metric(b.gridMetrics, "s", R.string.m_speed, sp?.let { fmt("%.0f km/h", it) } ?: "—", corner = satView)
+        (metricViews["s"]?.parent?.parent as? View)?.setOnClickListener { showSatelliteInfo() }
+        watchSatellites()
+        if (reachBtn.parent == null) (b.gridMetrics.parent as? LinearLayout)?.let { p ->
+            p.addView(reachBtn, p.indexOfChild(b.gridMetrics) + 1, LinearLayout.LayoutParams(-1, -2).apply { val m = (4 * dp).toInt(); setMargins(m, m, m, m) })
+        }
+    }
+
+    // ── Satellites, in the corner of the speed tile ──────────────────────────
+
+    private var inFront = false
+    private var livePage = true
+    private val satellites = Satellites(ctx) { drawSatellites() }
+    private val satView = label("—", cGrey, 11f, bold = true).apply {
+        compoundDrawablePadding = (3 * dp).toInt(); gravity = Gravity.CENTER_VERTICAL
+    }
+    private val satIcon = androidx.core.content.ContextCompat.getDrawable(ctx, R.drawable.ic_satellite)!!.mutate()
+        .apply { val s = (13 * dp).toInt(); setBounds(0, 0, s, s) }
+
+    private fun watchSatellites() {
+        val i = lastInfo
+        satellites.watch(inFront && livePage && prefs.vehicle.mobile && prefs.tripsEnabled &&
+            BleService.connectionState.value == BleService.ConnectionState.CONNECTED && i != null &&
+            (i.current <= 0.1 || com.vanaccess.bms.reports.SessionRecorder.regen(i.current)))
+        drawSatellites()
+    }
+
+    private fun satColor() = when (satellites.state) {
+        Satellites.State.FIXED -> cGreen; Satellites.State.SEARCHING -> cOrange
+        Satellites.State.OFF, Satellites.State.NO_PERMISSION -> cRed; Satellites.State.IDLE -> cGrey
+    }
+
+    /** Green and how many hold the position; orange while looking; red when the phone gives none. */
+    private fun drawSatellites() {
+        val c = satColor()
+        satIcon.setTint(c)
+        satView.setCompoundDrawablesRelative(satIcon, null, null, null)
+        satView.text = when (satellites.state) {
+            Satellites.State.FIXED, Satellites.State.SEARCHING -> com.vanaccess.bms.text.Bidi.ltr("${satellites.used}/${satellites.seen}")
+            Satellites.State.OFF, Satellites.State.NO_PERMISSION -> "✕"; Satellites.State.IDLE -> "—"
+        }
+        satView.setTextColor(c)
+        satView.contentDescription = ctx.getString(satText())
+    }
+
+    private fun satText() = when (satellites.state) {
+        Satellites.State.FIXED -> R.string.sat_fixed; Satellites.State.SEARCHING -> R.string.sat_searching
+        Satellites.State.OFF -> R.string.gps_off_banner; Satellites.State.NO_PERMISSION -> R.string.gps_perm_banner
+        Satellites.State.IDLE -> R.string.sat_idle
+    }
+
+    private fun showSatelliteInfo() {
+        val on = satellites.state == Satellites.State.FIXED || satellites.state == Satellites.State.SEARCHING
+        val msg = ctx.getString(satText()) + (if (on) "\n\n" + com.vanaccess.bms.ui.Fmt.str(ctx, R.string.sat_counts, satellites.used, satellites.seen) else "") +
+            (satellites.accuracyM?.takeIf { on }?.let { "\n" + com.vanaccess.bms.ui.Fmt.str(ctx, R.string.sat_accuracy, it) } ?: "")
+        com.vanaccess.bms.ui.AppDialog.info(ctx, ctx.getString(R.string.sat_title), msg)
+    }
+
+    // ── Will I make it ───────────────────────────────────────────────────────
+
+    private val reachBtn by lazy {
+        label("🏁  " + ctx.getString(R.string.reach_title), Color.WHITE, 15f, bold = true, center = true).apply {
+            setPadding((14 * dp).toInt(), (11 * dp).toInt(), (14 * dp).toInt(), (11 * dp).toInt())
+            background = GradientDrawable().apply { cornerRadius = 16 * dp; setColor(Color.parseColor("#1F2E4A")); setStroke((1 * dp).toInt(), Color.parseColor("#2A6FB8")) }
+            isClickable = true; isFocusable = true
+            setOnClickListener { askReach() }
+        }
+    }
+
+    private fun askReach() {
+        val addr = prefs.selectedDeviceAddress
+        kotlin.concurrent.thread {
+            val speed = runCatching { com.vanaccess.bms.reports.Reach.speed(prefs.vehicleType, com.vanaccess.bms.reports.ReportStore.get(ctx)
+                .list(com.vanaccess.bms.reports.Session.TYPE_TRIP, 100, addr)) }.getOrNull()
+            fragment.activity?.runOnUiThread {
+                if (fragment.view != null) ReachDialog.show(ctx, prefs, lastRange, lastInfo?.fullCapacity ?: 0.0, speed,
+                    BleService.connectionState.value == BleService.ConnectionState.CONNECTED)
+            }
+        }
     }
 
     private fun showRangeInfo() {
@@ -1092,7 +1177,7 @@ class BatteryScreen(
     }
 
     /** Large metric tile kept across updates (no re-inflation every second). */
-    private fun metric(grid: GridLayout, key: String, labelRes: Int, value: String, color: Int? = null) {
+    private fun metric(grid: GridLayout, key: String, labelRes: Int, value: String, color: Int? = null, corner: TextView? = null) {
         val tv = metricViews[key] ?: run {
             val card = MaterialCardView(ctx).apply {
                 setCardBackgroundColor(Color.parseColor("#1E2130"))
@@ -1104,7 +1189,14 @@ class BatteryScreen(
                 orientation = LinearLayout.VERTICAL
                 setPadding((14 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
             }
-            col.addView(label(ctx.getString(labelRes), cGrey, 12f))
+            if (corner == null) col.addView(label(ctx.getString(labelRes), cGrey, 12f))
+            else col.addView(LinearLayout(ctx).apply {
+                // On the title's own line: the tile keeps its size
+                gravity = Gravity.CENTER_VERTICAL
+                addView(label(ctx.getString(labelRes), cGrey, 12f), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                (corner.parent as? ViewGroup)?.removeView(corner)
+                addView(corner)
+            })
             val v = label(value, Color.WHITE, metricSize(), bold = true)
             col.addView(v)
             card.addView(col)

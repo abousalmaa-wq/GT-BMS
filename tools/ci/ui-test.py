@@ -52,6 +52,33 @@ def tap(t, scrolls=0, wait=1.5):
     check(f"find “{t}”", False); return False
 
 
+def tap_desc(t, wait=2):
+    """By its spoken description (icons without text)."""
+    for _ in range(3):
+        m = [n for n in nodes() if t in n.get("content-desc", "")]
+        if m: a = box(m[0]); sh(f"input tap {(a[0]+a[2])//2} {(a[1]+a[3])//2}"); time.sleep(wait); return True
+        time.sleep(1)
+    check(f"find the icon “{t}”", False); return False
+
+
+def finger(n): adb("emu", "finger", "touch", str(n)); time.sleep(.6); adb("emu", "finger", "remove"); time.sleep(1.2)
+
+
+def enrol():
+    """One fingerprint (number 1) in the phone's own settings; its screens differ, so press on until it is done."""
+    sh("am start -a android.settings.FINGERPRINT_ENROLL"); time.sleep(4)
+    for _ in range(45):
+        t = texts()
+        if any("PIN" in x for x in t) and not any("fingerprint added" in x.lower() for x in t): sh("input text 1234"); sh("input keyevent 66"); time.sleep(3); continue
+        if any("added" in x.lower() for x in t) or "done" in [x.lower() for x in t]: break
+        b = next((x for x in t if x.lower() in ("i agree", "agree", "more", "next", "start", "continue", "ok")), None)
+        if b: tap(b)
+        else: finger(1)
+    d = next((x for x in texts() if x.lower() == "done"), None)
+    if d: tap(d)
+    out = sh("dumpsys fingerprint"); return '"count":1' in out or "count: 1" in out
+
+
 def check(name, ok):
     print(("ok    " if ok else "FAIL  ") + name, flush=True)
     if not ok: failures.append(name); shot(f"fail-{len(failures)}"); print("      on screen:", texts()[:25])
@@ -116,11 +143,60 @@ shot("01-live"); print("range:", r); check("range out of reach comes from the tr
 stop(); start(); r2 = [int(m.group(1)) for x in texts() for m in [re.search(r"≈ (\d+) km", x)] if m]
 check("the same range after a restart", r == r2)
 
+# 1b. Will I make it: about 85 km of range
+check("no dBm in the header", not any("dBm" in x for x in texts()))
+tap("Will I make it?", scrolls=2)
+def distance(km): tap_field(); sh("input keyevent 123"); sh(";".join(["input keyevent 67"] * 5)); sh(f"input text {km}"); time.sleep(1.5)
+def tap_field():
+    a = box(next(n for n in nodes() if n.get("class") == "android.widget.EditText")); sh(f"input tap {(a[0]+a[2])//2} {(a[1]+a[3])//2}"); time.sleep(1)
+distance(20); check("near: yes", has("Yes, comfortably", 3)); shot("01b-reach-yes")
+tap("There and back"); distance(60); sh("input keyevent 4"); time.sleep(1); check("60 km and back: one way only", has("Enough to get there only", 3)); shot("01c-reach-one-way")
+tap("One way"); distance(400); sh("input keyevent 4"); time.sleep(1); check("400 km: no", has("No, not enough", 3)); tap("Close")
+
 # 2. Reports
 tap("Battery"); tap("Reports"); tap("Consumption"); time.sleep(2); shot("02-consumption")
 t = " ".join(texts()); check("recovered distance", bool(re.search(r"≈ \d+\.\d km", t))); check("tyre pressure", "Tyre pressure" in t); check("rising consumption noticed", "low tyre pressure" in t)
 tap("Charges"); time.sleep(1); sh("input tap 540 720"); time.sleep(2); sh("input swipe 540 1500 540 700 300"); time.sleep(1); shot("03-charge")
 sh("input keyevent 4"); time.sleep(1)
+def chip(t):
+    """A filter that may be off the row's end."""
+    for i in range(4):
+        if any(t == x for x in texts()): return tap(t)
+        y = box(next(n for n in nodes() if n.get("text") in ("Charges", "Trips", "Daily", "Consumption", "Levels")))[1] + 20; sh(f"input swipe 900 {y} 300 {y} 300"); time.sleep(1)
+    check(f"find the filter {t}", False)
+chip("Levels"); time.sleep(2)
+for _ in range(4):
+    if has("Health over time", 0): break
+    sh("input swipe 500 1500 500 800 300"); time.sleep(1)
+shot("03b-health"); check("health over time", has("First measurements", 3))
+chip("Maintenance"); time.sleep(1); shot("03c-maintenance"); check("maintenance checks", has("Tyre pressure", 3) and has("In 14 days", 1))
+tap("Log work", scrolls=3); tap("Brakes"); tap("Note (optional)"); sh("input text pads"); sh("input keyevent 4"); time.sleep(1); tap("Save")
+for _ in range(4):
+    if has("pads", 0): break
+    sh("input swipe 500 1500 500 700 300"); time.sleep(1)
+check("work logged", has("pads", 1)); shot("03d-log")
+for _ in range(2): y = box(next(n for n in nodes() if n.get("text") == "Levels"))[1] + 20; sh(f"input swipe 900 {y} 300 {y} 300"); time.sleep(1)
+tap_desc("Export reports"); tap("Battery report (PDF)"); check("PDF made", has("The report is ready", 15)); tap("Share"); time.sleep(2); shot("03e-pdf-share"); sh("input keyevent 4"); time.sleep(1)
+pdf = sh(f"run-as {PKG} ls cache/exports").split()
+if pdf: open("shots/report-en.pdf", "wb").write(adb("exec-out", "run-as", PKG, "cat", "cache/exports/" + pdf[-1], raw=True))
+check("PDF file", bool(pdf) and os.path.getsize("shots/report-en.pdf") > 5000)
+
+# 2b. Automatic encrypted backup
+tap("Settings"); tap("Backup", scrolls=3); shot("04b-backup-off"); tap("Turn on")
+def two(pw):
+    for i in (-2, -1):   # read again each time: the keyboard moves the window
+        a = box([n for n in nodes() if n.get("class") == "android.widget.EditText"][i])
+        sh(f"input tap {(a[0]+a[2])//2} {(a[1]+a[3])//2}"); time.sleep(1.5); sh(f"input text {pw}"); time.sleep(.5)
+two("abc"); tap("Save"); check("short password refused", has("Too short", 3)); tap("Cancel"); tap("Turn on"); two("secret1"); tap("Save"); check("first backup", has("1 copy saved", 20)); shot("04c-backup-on")
+tap("Back up now", wait=4); check("two copies counted", has("2 copies saved", 10))
+tap("Keep:"); tap("the last 3"); [tap("Back up now", wait=4) for _ in range(2)]; check("the oldest deleted by itself", has("3 copies saved", 10)); check("three files", sh(f"run-as {PKG} ls files/backups").count(".gtbms") == 3)
+first = sh(f"run-as {PKG} ls files/backups").split()[0]; head = adb("exec-out", "run-as", PKG, "cat", "files/backups/" + first, raw=True)
+check("encrypted file", head[:8] == b"GTBMSENC" and b"PK\x03\x04" not in head[:64]); print("      ", first, head[:12])
+tap("Delete", scrolls=2); time.sleep(1); tap("Delete"); time.sleep(2)
+for _ in range(3): sh("input swipe 500 700 500 1500 300")
+time.sleep(1); check("one deleted by hand", has("2 copies saved", 5)); shot("04d-backups")
+a = box(next(n for n in nodes() if n.get("text") == "Restore")); sh(f"input tap {(a[0]+a[2])//2} {(a[1]+a[3])//2}"); time.sleep(2); check("restoring asks first", has("Restore this backup?", 8)); tap("Restore", wait=8); start(); check("the app is back after restoring", has("Settings", 10))
+tap("Battery"); tap("Reports"); tap("Charges"); check("reports still there", has("90%", 5))
 tap("Info"); shot("04-info"); check("signal strength row", has("Signal strength", 3))
 
 # 3. The lock
@@ -151,10 +227,31 @@ stop(); start(); check("no lock any more", not has("Draw the pattern", 2))
 security(); tap("Set a password"); sh("input text abcd"); sh("input keyevent 61"); sh("input text abcd"); time.sleep(1); tap("Save"); check("password set", has("Protected by a password")); shot("12-password")
 stop(); start(); shot("13-password-lock"); tap("Password"); sh("input text abcd"); sh("input keyevent 66"); check("password opens", has("Settings", 8))
 
+# 6b. The fingerprint: GT-BMS's own design, no window of Android's
+if enrol():
+    start(); tap("Password") if has("Enter the password", 2) else None
+    if has("Enter the password", 0): sh("input text abcd"); sh("input keyevent 66"); time.sleep(3)
+    security()
+    if has("Protected operation", 2): tap("Password"); sh("input text abcd"); sh("input keyevent 66"); time.sleep(3)
+    tap("Fingerprint", wait=2); shot("13b-finger-on"); check("turning on asks for a finger", has("Touch the sensor", 3)); finger(1); time.sleep(1)
+    stop(); start(); shot("13c-finger-lock"); check("the lock waits for a finger", has("Touch the sensor", 5)); check("the password stays there too", has("Enter the password", 1))
+    finger(2); shot("13d-finger-miss"); finger(1); check("the finger opens", has("Settings", 8) and not has("Enter the password", 0))
+else: print("fingerprint not set up on this emulator, left out:", sh("dumpsys fingerprint")[:600]); shot("13b-no-finger")
+
 # 7. Arabic, larger letters: the rows as most users see them
 sh("settings put system font_scale 1.3"); sh(f"cmd locale set-app-locales {PKG} --locales ar-MA"); time.sleep(4); stop(); start()
 tap("كلمة المرور"); sh("input text abcd"); sh("input keyevent 66"); time.sleep(3)
 tap("البطارية"); tap("التقارير"); tap("الشحن"); time.sleep(1); sh("input tap 540 760"); time.sleep(2); shot("14-ar-charge-a"); sh("input swipe 540 1500 540 600 300"); time.sleep(1); shot("15-ar-charge-b")
+sh("input keyevent 4"); time.sleep(1)
+if not any("تصدير التقارير" in n.get("content-desc", "") for n in nodes()):
+    y = box(next(n for n in nodes() if n.get("text") in ("اليومي", "الشحن")))[1] + 20
+    for _ in range(3): sh(f"input swipe 300 {y} 900 {y} 300"); time.sleep(1)
+tap_desc("تصدير التقارير"); tap("تقرير البطارية (PDF)"); time.sleep(6); sh("input keyevent 4"); time.sleep(1)
+pdf = sh(f"run-as {PKG} ls -t cache/exports").split()
+if pdf: open("shots/report-ar.pdf", "wb").write(adb("exec-out", "run-as", PKG, "cat", "cache/exports/" + pdf[0], raw=True))
+sh("input tap 540 2170"); time.sleep(2); shot("16-ar-live")
+if has("هل أصل؟", 1): tap("هل أصل؟"); time.sleep(1); shot("17-ar-reach"); tap("إغلاق")
+tap("الإعدادات"); tap("النسخ الاحتياطي", scrolls=3); time.sleep(2); shot("18-ar-backup")
 
 crash = adb("logcat", "-d", "-b", "crash")
 check("no crash", PKG not in crash)

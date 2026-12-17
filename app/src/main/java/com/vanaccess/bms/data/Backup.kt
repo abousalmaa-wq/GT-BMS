@@ -19,46 +19,56 @@ object Backup {
     private const val DB = "gt_bms_reports.db"
     private const val PREFS = "gt_bms_prefs"
 
-    fun export(ctx: Context, out: Uri) {
-        ReportStore.get(ctx).close()                       // flush the database to its file
-        val dbFile = ctx.getDatabasePath(DB)
+    /** The whole backup as a ZIP. */
+    fun bytes(ctx: Context): ByteArray {
+        val store = ReportStore.get(ctx)
+        // Closed (flushed to its file) and held while it is read: a trip being saved waits a moment
+        val db = synchronized(store) { store.close(); ctx.getDatabasePath(DB).takeIf { it.exists() }?.readBytes() }
         val prefsFile = File(ctx.applicationInfo.dataDir, "shared_prefs/$PREFS.xml")
-        ctx.contentResolver.openOutputStream(out)?.use { os ->
-            ZipOutputStream(os).use { zip ->
-                zip.putNextEntry(ZipEntry("manifest.json"))
-                zip.write(JSONObject().put("app", "GT-BMS").put("format", 1)
-                    .put("created", System.currentTimeMillis()).toString(2).toByteArray())
-                zip.closeEntry()
-                if (dbFile.exists()) { zip.putNextEntry(ZipEntry(DB)); dbFile.inputStream().use { it.copyTo(zip) }; zip.closeEntry() }
-                if (prefsFile.exists()) { zip.putNextEntry(ZipEntry("$PREFS.xml")); prefsFile.inputStream().use { it.copyTo(zip) }; zip.closeEntry() }
-            }
-        } ?: error("cannot write")
+        val out = java.io.ByteArrayOutputStream()
+        ZipOutputStream(out).use { zip ->
+            zip.putNextEntry(ZipEntry("manifest.json"))
+            zip.write(JSONObject().put("app", "GT-BMS").put("format", 1)
+                .put("created", System.currentTimeMillis()).toString(2).toByteArray())
+            zip.closeEntry()
+            if (db != null) { zip.putNextEntry(ZipEntry(DB)); zip.write(db); zip.closeEntry() }
+            if (prefsFile.exists()) { zip.putNextEntry(ZipEntry("$PREFS.xml")); prefsFile.inputStream().use { it.copyTo(zip) }; zip.closeEntry() }
+        }
+        return out.toByteArray()
     }
 
-    /** Restore; the app must be restarted afterwards (see [restart]). */
-    fun import(ctx: Context, input: Uri) {
+    fun export(ctx: Context, out: Uri) {
+        val b = bytes(ctx)
+        ctx.contentResolver.openOutputStream(out)?.use { it.write(b) } ?: error("cannot write")
+    }
+
+    fun read(ctx: Context, input: Uri): ByteArray = ctx.contentResolver.openInputStream(input)?.use { it.readBytes() } ?: error("cannot read")
+
+    /** Restore a plain ZIP (an encrypted one is opened first, see [Vault]); the app must be restarted afterwards (see [restart]). */
+    fun restore(ctx: Context, zipBytes: ByteArray) {
         var seenManifest = false
         var db: ByteArray? = null
         var prefsXml: ByteArray? = null
-        ctx.contentResolver.openInputStream(input)?.use { ins ->
-            ZipInputStream(ins).use { zip ->
-                while (true) {
-                    val e = zip.nextEntry ?: break
-                    when (e.name) {
-                        "manifest.json" -> seenManifest = JSONObject(zip.readBytes().decodeToString()).optString("app") == "GT-BMS"
-                        DB -> db = zip.readBytes()
-                        "$PREFS.xml" -> prefsXml = zip.readBytes()
-                    }
+        ZipInputStream(zipBytes.inputStream()).use { zip ->
+            while (true) {
+                val e = zip.nextEntry ?: break
+                when (e.name) {
+                    "manifest.json" -> seenManifest = JSONObject(zip.readBytes().decodeToString()).optString("app") == "GT-BMS"
+                    DB -> db = zip.readBytes()
+                    "$PREFS.xml" -> prefsXml = zip.readBytes()
                 }
             }
-        } ?: error("cannot read")
+        }
         require(seenManifest) { "not a GT-BMS backup" }
         db?.let { bytes ->
-            ReportStore.get(ctx).close()
-            val f = ctx.getDatabasePath(DB)
-            f.parentFile?.mkdirs()
-            listOf("-wal", "-shm", "-journal").forEach { File(f.path + it).delete() }
-            f.writeBytes(bytes)
+            val store = ReportStore.get(ctx)
+            synchronized(store) {
+                store.close()
+                val f = ctx.getDatabasePath(DB)
+                f.parentFile?.mkdirs()
+                listOf("-wal", "-shm", "-journal").forEach { File(f.path + it).delete() }
+                f.writeBytes(bytes)
+            }
         }
         prefsXml?.let { applyPrefs(ctx, it) }
     }

@@ -42,7 +42,7 @@ fun main(args: Array<String>) {
     val monitor = Monitor(home)
     args.indexOf("--filter").takeIf { it >= 0 }?.let { ReportsMemory.filter = args[it + 1] }
     if ("--snapshot" in args) monitor.alarms.quiet = true
-    args.indexOf("--import").takeIf { it >= 0 }?.let { println("imported " + monitor.importPhoneBackup(File(args[it + 1]))) }
+    args.indexOf("--import").takeIf { it >= 0 }?.let { println("imported " + monitor.importPhoneBackup(File(args[it + 1])) { System.getenv("GTBMS_BACKUP_PASSWORD") }) }
     if ("--sim-charge" in args) monitor.startChargeSim(args.indexOf("--speed").takeIf { it >= 0 }?.let { args[it + 1].toInt() } ?: 10,
         args.indexOf("--sim-soc").takeIf { it >= 0 }?.let { args[it + 1].toInt() } ?: 69)
     else if ("--snapshot" in args || "--replay" in args) monitor.startReplay(args.indexOf("--replay").takeIf { it >= 0 }?.let { File(args[it + 1]).readText() })
@@ -65,8 +65,12 @@ fun main(args: Array<String>) {
             window.minimumSize = java.awt.Dimension(900, 640)
             App(monitor, onImport = {
                 Thread {
-                    val f = FilePicker.open(Tr["import"], "zip") ?: return@Thread
-                    val msg = runCatching { String.format(java.util.Locale.US, Tr["imported"], monitor.importPhoneBackup(f)) }.getOrElse { Tr["importFail"] }
+                    val f = FilePicker.open(Tr["import"], "zip", "gtbms") ?: return@Thread
+                    val msg = runCatching {
+                        val n = monitor.importPhoneBackup(f) { FilePicker.password(Tr["importPassword"]) }
+                        if (n < 0) return@Thread
+                        String.format(java.util.Locale.US, Tr["imported"], n)
+                    }.getOrElse { Tr[if (it is com.vanaccess.bms.data.Vault.WrongPassword) "importWrong" else "importFail"] }
                     monitor.log.add(Tr["import"], msg)
                     monitor.notice.value = msg
                 }.apply { isDaemon = true; start() }

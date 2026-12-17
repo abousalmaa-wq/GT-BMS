@@ -55,6 +55,8 @@ class ReportsView(private val fragment: Fragment, private val b: FragmentBattery
     /** Consumption over a period, against fuel (as on the computer). */
     private val USE = "use"
     private var useDays = 30
+    /** Checks due by km or days, and the log of what was done. */
+    private val CARE = "care"
     private val adapter = Adapter()
     private val dayAdapter = DayAdapter()
 
@@ -116,22 +118,22 @@ class ReportsView(private val fragment: Fragment, private val b: FragmentBattery
         // One filter for energy taken out of the battery: called "Trips" for vehicles and
         // "Discharge" for home/storage or stationary use — it lists both kinds of session.
         val outLabel = if (com.vanaccess.bms.data.AppPreferences(ctx).vehicle.mobile) R.string.rep_trips else R.string.rep_discharges
-        listOf(
-            null to ctx.getString(R.string.rep_all),
-            Session.TYPE_CHARGE to ctx.getString(R.string.rep_charges),
-            DISCHARGES to ctx.getString(outLabel),
-            DAILY to ctx.getString(R.string.rep_daily),
-            OFFLINE to "Consommation hors ligne",
-            USE to ctx.getString(R.string.cons_title),
-            LEVELS to ctx.getString(R.string.levels_title),
-        ).forEach { (type, label) ->
-            b.chipsReports.addView(Chip(ctx).apply {
-                text = label
-                isCheckable = true
-                isChecked = type == filter
-                setOnClickListener { filter = type; reload() }
-            })
-        }
+        listOf(null to R.string.rep_all, Session.TYPE_CHARGE to R.string.rep_charges, DISCHARGES to outLabel,
+            DAILY to R.string.rep_daily, USE to R.string.cons_title, LEVELS to R.string.levels_title, CARE to R.string.maint_title)
+            .forEach { (type, label) ->
+                b.chipsReports.addView(Chip(ctx).apply {
+                    text = ctx.getString(label)
+                    isCheckable = true
+                    isChecked = type == filter
+                    setOnClickListener {
+                        filter = type; reload()
+                        // Each filter starts at its top, with its chip whole on the screen
+                        b.scrollLevels.scrollTo(0, 0)
+                        it.requestRectangleOnScreen(android.graphics.Rect(-(12 * dp).toInt(), 0, it.width + (12 * dp).toInt(), it.height))
+                    }
+                })
+            }
+        
         // Export as an icon-only chip on the same row as the filters
         b.chipsReports.addView(Chip(ctx).apply {
             text = ""
@@ -154,18 +156,10 @@ class ReportsView(private val fragment: Fragment, private val b: FragmentBattery
         refreshBatteryChip()
         val store = ReportStore.get(ctx)
         val f = filter
-        val panel = f == LEVELS || f == USE || f == OFFLINE
+        val panel = f == LEVELS || f == USE || f == CARE
         b.scrollLevels.visibility = if (panel) View.VISIBLE else View.GONE
         b.rvReports.visibility = if (panel) View.GONE else View.VISIBLE
-        if (panel) {
-            b.tvReportsEmpty.visibility = View.GONE
-            when (f) {
-                USE -> loadUse()
-                OFFLINE -> loadOffline()
-                else -> loadLevels()
-            }
-            return
-        }
+        if (panel) { b.tvReportsEmpty.visibility = View.GONE; when (f) { USE -> loadUse(); CARE -> loadCare(); else -> loadLevels() }; return }
         if (f == DAILY) {
             thread {
                 val days = com.vanaccess.bms.reports.DayReport.all(
@@ -772,14 +766,82 @@ class ReportsView(private val fragment: Fragment, private val b: FragmentBattery
     // ── Export ───────────────────────────────────────────────────────────────
 
     private fun chooseExport() {
-        val blue = Color.parseColor("#2A6FB8")
+        fun guarded(job: () -> Unit) = com.vanaccess.bms.lock.AppLock.guard(fragment.activity, com.vanaccess.bms.lock.AppLock.Guard.DATA, job)
         com.vanaccess.bms.ui.AppDialog.show(ctx, ctx.getString(R.string.export_title),
-            message = ctx.getString(R.string.export_csv) + "\n" + ctx.getString(R.string.export_gpx),
-            buttons = listOf(
-                com.vanaccess.bms.ui.AppDialog.Btn("CSV", blue) { com.vanaccess.bms.lock.AppLock.guard(fragment.activity, com.vanaccess.bms.lock.AppLock.Guard.DATA) { export(gpx = false) } },
-                com.vanaccess.bms.ui.AppDialog.Btn("GPX", blue) { com.vanaccess.bms.lock.AppLock.guard(fragment.activity, com.vanaccess.bms.lock.AppLock.Guard.DATA) { export(gpx = true) } },
-                com.vanaccess.bms.ui.AppDialog.Btn(ctx.getString(R.string.btn_cancel), com.vanaccess.bms.ui.AppDialog.GREY),
-            ))
+            items = listOf("📄  " + ctx.getString(R.string.pdf_export), "📊  " + ctx.getString(R.string.export_csv), "🗺  " + ctx.getString(R.string.export_gpx)),
+            onItem = { i -> guarded { when (i) { 0 -> exportPdf(); 1 -> export(gpx = false); else -> export(gpx = true) } } },
+            buttons = listOf(com.vanaccess.bms.ui.AppDialog.Btn(ctx.getString(R.string.btn_cancel), com.vanaccess.bms.ui.AppDialog.GREY)))
+    }
+
+    /** The design capacity is known only for the battery selected now. */
+    private fun designAh(): Double? = if (bat() == com.vanaccess.bms.data.AppPreferences(ctx).selectedDeviceAddress) com.vanaccess.bms.ui.AdviceText.limits(ctx).designAh else null
+
+    private fun exportPdf() {
+        val app = ctx.applicationContext
+        val bat = bat(); val name = batteryName(bat); val design = designAh()
+        android.widget.Toast.makeText(app, R.string.pdf_making, android.widget.Toast.LENGTH_SHORT).show()
+        thread {
+            // The activity's context: the report is in the language chosen in the app
+            val r = runCatching { com.vanaccess.bms.ui.PdfReport.make(ctx, bat, name, design) }
+            fragment.activity?.runOnUiThread {
+                val f = r.getOrNull()
+                if (f == null) { android.widget.Toast.makeText(app, r.exceptionOrNull()?.message ?: app.getString(R.string.export_empty), android.widget.Toast.LENGTH_LONG).show(); return@runOnUiThread }
+                runCatching {
+                    val uri = androidx.core.content.FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", f)
+                    fun intent(action: String) = android.content.Intent(action).addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    val view = intent(android.content.Intent.ACTION_VIEW).setDataAndType(uri, "application/pdf")
+                    val send = intent(android.content.Intent.ACTION_SEND).setType("application/pdf").putExtra(android.content.Intent.EXTRA_STREAM, uri)
+                        .apply { clipData = android.content.ClipData.newRawUri("", uri) }
+                    val blue = Color.parseColor("#2A6FB8")
+                    AD.show(ctx, ctx.getString(R.string.pdf_export), message = ctx.getString(R.string.pdf_ready), buttons = listOf(
+                        AD.Btn(ctx.getString(R.string.pdf_open), blue) { runCatching { ctx.startActivity(view) }.onFailure { android.widget.Toast.makeText(app, R.string.pdf_no_viewer, android.widget.Toast.LENGTH_LONG).show() } },
+                        AD.Btn(ctx.getString(R.string.pdf_share), AD.GREEN) { ctx.startActivity(android.content.Intent.createChooser(send, ctx.getString(R.string.pdf_export))) }))
+                }
+            }
+        }
+    }
+
+    // ── Maintenance ──────────────────────────────────────────────────────────
+
+    private fun loadCare() {
+        val bat = bat()
+        thread {
+            val trips = ReportStore.get(ctx).list(Session.TYPE_TRIP, 5000, bat).map { it.startMs to it.d("distance_km") }
+            fragment.activity?.let { act -> act.runOnUiThread {
+                if (fragment.view != null && filter == CARE && bat == bat()) MaintenanceView(act, b.boxLevels, bat, trips).render() } }
+        }
+    }
+
+    /** Capacity month by month from the charges, where it stands and what to do. */
+    private fun renderCurve(box: LinearLayout, cu: com.vanaccess.bms.reports.HealthCurve.Curve?) {
+        val T = com.vanaccess.bms.ui.HealthText
+        val c = card(box, "📉 " + ctx.getString(R.string.hc_title))
+        if (cu == null) { c.addView(text(ctx.getString(R.string.hc_none), cGrey, 13f, false)); return }
+        val color = T.color(cu.level)
+        c.addView(text(com.vanaccess.bms.text.Bidi.join(f("%d%%", cu.pct), ctx.getString(T.level(cu.level))), color, 17f, true))
+        c.addView(text(ctx.getString(T.todo(cu.level)), Color.WHITE, 13f, false).apply { setPadding(0, (2 * dp).toInt(), 0, (6 * dp).toInt()) })
+        c.addView(row(ctx.getString(R.string.hc_capacity), f("%.1f Ah", cu.baseAh * cu.pct / 100)))
+        cu.perYear?.let { c.addView(row(ctx.getString(R.string.hc_per_year), f("%.1f%%", it))) }
+        cu.yearsTo80?.let { c.addView(row(ctx.getString(R.string.hc_to_80), com.vanaccess.bms.ui.Fmt.str(ctx, R.string.hc_years, it))) }
+        if (cu.months.size > 1) {
+            val chart = LineChart(ctx)
+            c.addView(chart, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (180 * dp).toInt()).apply { topMargin = (6 * dp).toInt() })
+            styleChart(chart)
+            chart.setTouchEnabled(false)
+            val v = cu.months.map { (it.ah / cu.baseAh * 100).toFloat() }
+            chart.data = LineData(LineDataSet(v.mapIndexed { i, y -> Entry(i.toFloat(), y) }, ctx.getString(R.string.hc_title) + " %").apply {
+                this.color = cBlue; setCircleColor(cBlue); circleRadius = 3f; setDrawCircleHole(false); setDrawValues(false); lineWidth = 2f })
+            chart.axisLeft.axisMinimum = minOf(70f, v.min() - 3); chart.axisLeft.axisMaximum = maxOf(105f, v.max() + 3)
+            chart.axisLeft.addLimitLine(com.github.mikephil.charting.components.LimitLine(80f, "80%").apply { lineColor = cOrange; textColor = cOrange; lineWidth = 1f; enableDashedLine(12f, 8f, 0f) })
+            chart.axisRight.isEnabled = false
+            chart.xAxis.position = com.github.mikephil.charting.components.XAxis.XAxisPosition.BOTTOM
+            chart.xAxis.granularity = 1f; chart.xAxis.setLabelCount(minOf(5, cu.months.size), false)
+            chart.xAxis.valueFormatter = object : ValueFormatter() {
+                override fun getFormattedValue(value: Float) = cu.months.getOrNull(Math.round(value))?.key ?: ""
+            }
+            chart.invalidate()
+        }
+        c.addView(text(ctx.getString(if (cu.fromDesign) R.string.hc_how else R.string.hc_how_first), cGrey, 12f, false).apply { setPadding(0, (6 * dp).toInt(), 0, 0) })
     }
 
     /** Write CSV (all reports) or GPX (GPS trips) to cache/exports and open the share sheet. */
@@ -989,6 +1051,7 @@ class ReportsView(private val fragment: Fragment, private val b: FragmentBattery
             val now = System.currentTimeMillis()
             val levels = store.levels(now - 14 * 86_400_000L, bat())
             val charges = store.list(Session.TYPE_CHARGE, 300, bat())
+            val curve = com.vanaccess.bms.reports.HealthCurve.of(store.list(Session.TYPE_CHARGE, 5000, bat()), designAh())
             val lim = com.vanaccess.bms.ui.AdviceText.limits(ctx)
             val info = com.vanaccess.bms.ble.BleService.basicInfo.value
             val fullAh = info?.fullCapacity ?: levels.lastOrNull()?.fullAh
@@ -1004,7 +1067,7 @@ class ReportsView(private val fragment: Fragment, private val b: FragmentBattery
             val capTest = com.vanaccess.bms.reports.CapacityTest.State.fromJson(
                 com.vanaccess.bms.data.AppPreferences(ctx).capacityTestJson)
             fragment.activity?.runOnUiThread {
-                if (fragment.view == null) return@runOnUiThread
+                if (fragment.view == null || filter != LEVELS) return@runOnUiThread
                 box.removeAllViews()
                 // Health
                 val hCard = card(box, "🩺 " + ctx.getString(R.string.health_title))
@@ -1020,6 +1083,7 @@ class ReportsView(private val fragment: Fragment, private val b: FragmentBattery
                         (measuredAh / designAh * 100).toInt(), designAh), cGreen, 14f, true))
                 }
                 renderCapacityTest(hCard, capTest, lowCal)
+                renderCurve(box, curve)
                 // Facts
                 val fCard = card(box, "📊 " + ctx.getString(R.string.levels_title))
                 fCard.addView(row(ctx.getString(R.string.levels_cycles), cycles?.toString() ?: "—"))

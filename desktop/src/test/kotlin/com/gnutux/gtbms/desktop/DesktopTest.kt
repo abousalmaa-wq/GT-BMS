@@ -39,6 +39,12 @@ class DesktopTest {
         val m = Monitor(home)
         assertEquals(2, m.importPhoneBackup(zip))
         assertEquals(0, m.importPhoneBackup(zip))                       // not twice
+        // The same backup encrypted by the phone: opens with its password only
+        val V = com.vanaccess.bms.data.Vault
+        val locked = File(tmp(), "GT-BMS-auto-20261217-120000.gtbms").apply { writeBytes(V.seal(zip.readBytes(), V.key("secret1", rounds = 1000))) }
+        assertEquals(-1, m.importPhoneBackup(locked))
+        assertEquals(0, m.importPhoneBackup(locked) { "secret1" })
+        assertTrue(runCatching { m.importPhoneBackup(locked) { "other" } }.exceptionOrNull() is com.vanaccess.bms.data.Vault.WrongPassword)
         val list = m.store.list()
         assertEquals(2, list.size)
         assertEquals(1, m.store.points(list.first { it.type == Session.TYPE_CHARGE }.id).size)
@@ -84,7 +90,7 @@ class DesktopTest {
             assertEquals(0, m.log.addFromPhone(listOf(com.vanaccess.bms.sync.SyncCodec.Notif(1_700_000_000_000, "انتهت الرحلة", "0.8 كم"))))
             // and the Live screen now shows the phone's reading
             val until2 = System.currentTimeMillis() + 10_000
-            while (m.state.value.basic == null && System.currentTimeMillis() < until2) Thread.sleep(50)
+            while ((m.state.value.basic == null || m.state.value.problem != null) && System.currentTimeMillis() < until2) Thread.sleep(50)
             assertTrue(m.state.value.viaPhone); assertEquals(48, m.state.value.basic?.soc); assertEquals(23, m.state.value.cells.size)
             assertEquals(null, m.state.value.problem)
             m.stop()

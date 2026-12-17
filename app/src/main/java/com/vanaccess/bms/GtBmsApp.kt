@@ -13,5 +13,6 @@ class GtBmsApp : Application() {
             runCatching { EventLog.crash(this, t.name, e) }
             system?.uncaughtException(t, e)
         }
+        com.vanaccess.bms.data.DailyJob.schedule(this)
     }
 }

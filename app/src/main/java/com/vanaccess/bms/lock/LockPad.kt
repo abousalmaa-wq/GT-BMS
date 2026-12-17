@@ -18,13 +18,17 @@ import com.vanaccess.bms.ui.AppDialog
 import kotlin.concurrent.thread
 
 /** Asks for the password or pattern (and fingerprint): whole screen in [LockActivity], a dialog for one operation. */
-class LockPad(private val act: Activity, private val onOk: () -> Unit, private val onForgot: () -> Unit) : LinearLayout(act) {
+class LockPad(private val act: Activity, private val onOk: () -> Unit, private val onForgot: () -> Unit,
+              /** Where the fingerprint goes; null = under the rest. */ fingerAt: ViewGroup? = null) : LinearLayout(act) {
     private val dp = resources.displayMetrics.density
     private val pattern = if (AppLock.kind(act) == AppLock.PATTERN) PatternView(act) else null
     private val field = if (pattern == null) secretField(act, R.string.lock_password) else null
     private val status = label(act, "", 14f, "#F5B83D")
     private val okBtn = button(act, R.string.lock_unlock, AppDialog.GREEN) { submit(field?.text.toString()) }
-    private val bioBtn = button(act, R.string.lock_use_bio, Color.parseColor("#2A6FB8")) { bio() }
+    private val finger = if (AppLock.bio(act)) FingerView(act) else null
+    private var listening = false
+    /** This phone reads the finger only in its own window, opened by a tap and never unasked. */
+    private var onlyPrompt = false
     private var busy = false
     private val tick = object : Runnable { override fun run() { showWait() } }
 
@@ -41,9 +45,12 @@ class LockPad(private val act: Activity, private val onOk: () -> Unit, private v
         }
         addView(status, wide(8))
         if (pattern == null) addView(okBtn, wide(8))
-        if (AppLock.bio(act)) addView(bioBtn, wide(8))
         if (AppLock.recovery(act)) addView(label(act, act.getString(R.string.lock_forgot), 14f, "#4DA3FF").apply {
             setPadding(0, (14 * dp).toInt(), 0, (6 * dp).toInt()); setOnClickListener { onForgot() } }, wide(4))
+        finger?.let { f ->
+            f.onTap { if (onlyPrompt) prompt() else listen() }
+            if (fingerAt != null) fingerAt.addView(f, LayoutParams(-1, -2)) else addView(f, wide(12))
+        }
     }
 
     private fun wide(top: Int) = LayoutParams(-1, -2).apply { topMargin = (top * dp).toInt() }
@@ -51,17 +58,34 @@ class LockPad(private val act: Activity, private val onOk: () -> Unit, private v
     override fun onAttachedToWindow() { super.onAttachedToWindow(); showWait() }
     override fun onDetachedFromWindow() { removeCallbacks(tick); Bio.stop(); super.onDetachedFromWindow() }
 
-    /** The system's fingerprint question; closing it leaves the password or pattern. */
-    fun bio() {
-        if (!AppLock.bio(act)) return
+    // The sensor is listened to while the lock is in front, and again each time it comes back
+    override fun onWindowFocusChanged(has: Boolean) { super.onWindowFocusChanged(has); if (has && !onlyPrompt) listen() }
+
+    private fun listen() {
+        val f = finger ?: return
+        if (listening || !AppLock.bio(act) || act.isFinishing) return
+        listening = true
+        f.waiting(R.string.lock_bio_touch)
+        Bio.listen(act, false, { f.miss(R.string.lock_bio_miss) }) { r -> listening = false; answer(r) }
+    }
+
+    /** Android's own window. */
+    private fun prompt() {
+        if (listening) return
+        listening = true
         Bio.ask(act, false, act.getString(R.string.app_name), act.getString(R.string.lock_bio_touch),
-            act.getString(if (pattern != null) R.string.lock_use_pattern else R.string.lock_use_password)) { r ->
-            when (r) {
-                "ok" -> { AppLock.bioPassed(act); onOk() }
-                // The phone's fingerprints changed: only the password may bring the fingerprint back
-                "changed" -> { AppLock.setBio(act, false); bioBtn.visibility = View.GONE; status.setText(R.string.lock_bio_changed) }
-                else -> {}
-            }
+            act.getString(if (pattern != null) R.string.lock_use_pattern else R.string.lock_use_password)) { r -> listening = false; answer(r) }
+    }
+
+    private fun answer(r: String) {
+        val f = finger ?: return
+        when (r) {
+            "ok" -> { f.right(); AppLock.bioPassed(act); onOk() }
+            // The phone's fingerprints changed: only the password may bring the fingerprint back
+            "changed" -> { AppLock.setBio(act, false); f.visibility = View.GONE; status.setText(R.string.lock_bio_changed) }
+            "lockout" -> f.rest(R.string.lock_bio_lockout)
+            "prompt", "no" -> { onlyPrompt = true; f.waiting(R.string.lock_bio_tap) }
+            else -> f.rest(R.string.lock_bio_tap)
         }
     }
 
@@ -112,14 +136,34 @@ class LockPad(private val act: Activity, private val onOk: () -> Unit, private v
         fun secretField(a: Activity, hint: Int): EditText = AppDialog.input(a, "", a.getString(hint),
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD).apply { isSaveEnabled = false }
 
-        /** One operation: the fingerprint is offered at once, over the dialog. */
+        /** One operation: the fingerprint is waited for at the foot of the same dialog. */
         fun dialog(act: Activity, action: () -> Unit) {
             if (act.isFinishing) return
             var d: android.app.Dialog? = null
             val pad = LockPad(act, { d?.dismiss(); action() }, { d?.dismiss(); LockActivity.recover(act) })
             d = AppDialog.show(act, "🔒 " + act.getString(R.string.lock_needed), body = pad,
                 buttons = listOf(AppDialog.Btn(act.getString(R.string.btn_cancel), AppDialog.GREY)))
-            pad.bio()
+        }
+
+        /** Turning the fingerprint on: one finger, read under GT-BMS's own design. */
+        fun enrol(act: Activity, done: (Boolean) -> Unit) {
+            val f = FingerView(act)
+            var d: android.app.Dialog? = null
+            var over = false
+            fun end(ok: Boolean) { if (over) return; over = true; runCatching { d?.dismiss() }; done(ok) }
+            fun ask() = Bio.ask(act, true, act.getString(R.string.lock_bio), act.getString(R.string.lock_bio_touch), act.getString(R.string.btn_cancel)) { end(it == "ok") }
+            d = AppDialog.show(act, act.getString(R.string.lock_bio), body = f, buttons = listOf(AppDialog.Btn(act.getString(R.string.btn_cancel), AppDialog.GREY)))
+            d.setOnDismissListener { if (!over) { Bio.stop(); Bio.forget(); end(false) } }
+            f.waiting(R.string.lock_bio_touch)
+            Bio.listen(act, true, { f.miss(R.string.lock_bio_miss) }) { r ->
+                if (over) return@listen
+                when (r) {
+                    "ok" -> { f.right(); f.postDelayed({ end(true) }, 350) }
+                    "prompt" -> { f.waiting(R.string.lock_bio_tap); f.onTap { ask() }; ask() }
+                    "lockout" -> f.rest(R.string.lock_bio_lockout)
+                    else -> end(false)
+                }
+            }
         }
 
         /** A new password or pattern, given twice. */

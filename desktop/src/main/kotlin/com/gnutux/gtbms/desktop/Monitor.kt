@@ -264,10 +264,15 @@ class Monitor(private val home: File = File(System.getProperty("user.home"))) {
         yieldedBy?.let { (h, p, c) -> yieldedBy = null; Thread { runCatching { com.vanaccess.bms.sync.SyncClient(h, p, c, PhoneLink.computerName()).resumeLink() } }.start() }
     }
 
-    /** A phone backup ZIP: its reports join those of this computer, its battery settings are taken. */
-    fun importPhoneBackup(zip: File): Int {
+    /**
+     * A phone backup, a ZIP or an encrypted one ([password] asked only then; null = given up): its
+     * reports join those of this computer, its battery settings are taken. -1 when given up.
+     */
+    fun importPhoneBackup(zip: File, password: () -> String? = { null }): Int {
+        var data = zip.readBytes()
+        if (com.vanaccess.bms.data.Vault.isVault(data)) data = com.vanaccess.bms.data.Vault.open(data, password() ?: return -1)
         var db: ByteArray? = null; var prefs: String? = null; var ok = false
-        ZipInputStream(zip.inputStream()).use { z ->
+        ZipInputStream(data.inputStream()).use { z ->
             while (true) {
                 val e = z.nextEntry ?: break
                 when (e.name) {

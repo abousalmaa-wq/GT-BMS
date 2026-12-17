@@ -59,15 +59,51 @@ object Bio {
 
     fun stop() { open?.cancel(); open = null }
 
-    /** fresh: being turned on, with a new key. done once, with "ok", "cancel", "changed" or "no". On the main thread. */
+    /**
+     * Waits for a finger on the sensor without any window of Android's, so GT-BMS shows its own fingerprint and the
+     * pattern or the password can be given meanwhile. miss: a finger that is not one of the phone's. done once: "ok",
+     * "cancel" (interrupted, the app left the screen), "changed", "lockout" (too many tries, for a while), "prompt"
+     * where this phone lets only its own window read the finger (often a sensor under the screen), or "no".
+     */
+    @Suppress("DEPRECATION")
+    fun listen(act: Activity, fresh: Boolean, miss: () -> Unit, done: (String) -> Unit) {
+        if (Build.VERSION.SDK_INT < 28) return done("no")
+        when (state(act)) { "ok" -> {}; "none" -> { forget(); return done(if (fresh) "no" else "changed") }; else -> return done("no") }
+        val f = act.getSystemService(android.hardware.fingerprint.FingerprintManager::class.java)
+        if (f == null || !runCatching { f.isHardwareDetected && f.hasEnrolledFingerprints() }.getOrDefault(false)) return done("prompt")
+        val sig = CancellationSignal()
+        var said = false
+        val say = { r: String -> if (!said) { said = true; if (open === sig) open = null; if (r != "ok" && fresh) forget(); done(r) } }
+        val c = cipher(fresh, say) ?: return
+        open?.cancel(); open = sig
+        try {
+            f.authenticate(android.hardware.fingerprint.FingerprintManager.CryptoObject(c), sig, 0, object : android.hardware.fingerprint.FingerprintManager.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(r: android.hardware.fingerprint.FingerprintManager.AuthenticationResult?) {
+                    // the key works only now, after a real fingerprint
+                    say(if (runCatching { r?.cryptoObject?.cipher?.doFinal(ByteArray(16)) != null }.getOrDefault(false)) "ok" else "no")
+                }
+                override fun onAuthenticationFailed() { if (!said) miss() }
+                override fun onAuthenticationError(code: Int, msg: CharSequence?) {
+                    say(when (code) {
+                        android.hardware.fingerprint.FingerprintManager.FINGERPRINT_ERROR_LOCKOUT,
+                        android.hardware.fingerprint.FingerprintManager.FINGERPRINT_ERROR_LOCKOUT_PERMANENT -> "lockout"
+                        android.hardware.fingerprint.FingerprintManager.FINGERPRINT_ERROR_CANCELED -> "cancel"
+                        else -> "prompt"
+                    })
+                }
+            }, android.os.Handler(android.os.Looper.getMainLooper()))
+        } catch (e: Exception) { say("prompt") }
+    }
+
+    /** Android's own window, where [listen] cannot. fresh: being turned on, with a new key. done once, with "ok", "cancel", "changed" or "no". On the main thread. */
     fun ask(act: Activity, fresh: Boolean, title: String, text: String, cancel: String, done: (String) -> Unit) {
         if (Build.VERSION.SDK_INT < 28) return done("no")
         when (state(act)) { "ok" -> {}; "none" -> { forget(); return done(if (fresh) "no" else "changed") }; else -> return done("no") }
+        val sig = CancellationSignal()
         var said = false
-        val say = { r: String -> if (!said) { said = true; open = null; done(r) } }
+        val say = { r: String -> if (!said) { said = true; if (open === sig) open = null; done(r) } }
         val cipher = cipher(fresh, say) ?: return
-        open?.cancel()
-        val sig = CancellationSignal(); open = sig
+        open?.cancel(); open = sig
         val b = BiometricPrompt.Builder(act).setTitle(title).apply { if (text.isNotEmpty()) setSubtitle(text) }.setNegativeButton(cancel, act.mainExecutor) { _, _ -> say("cancel") }
         if (Build.VERSION.SDK_INT >= 29) b.setConfirmationRequired(false)
         if (Build.VERSION.SDK_INT >= 30) b.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)

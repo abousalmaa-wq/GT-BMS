@@ -122,6 +122,11 @@
                 android:name="autoStoreLocales"
                 android:value="true" />
         </service>
+        <!-- Automatic backup and maintenance reminders, a few times a day -->
+        <service
+            android:name=".data.DailyJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
         <receiver android:name=".ble.ChargeTimerReceiver" android:exported="false" />
         <!-- Wakes monitoring every ~15 min while the phone sleeps -->
         <receiver android:name=".ble.KeepAliveReceiver" android:exported="false" />
