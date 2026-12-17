@@ -33,6 +33,15 @@ data class DayReport(
     val socLow: Int? = null,
     /** The day ended on a charge (its last value is the charge's end). */
     val endsCharged: Boolean = false,
+    /** Discharges (including offline consumption) of the day. */
+    val discharges: List<Session> = emptyList(),
+    /** Offline consumption totals for this day. */
+    val offlineCount: Int = 0,
+    val offlineAh: Double = 0.0,
+    val offlineWh: Double = 0.0,
+    /** Estimated BMS self-consumption at rest (2.5% per 24h) for this day. */
+    val idleHours: Double = 0.0,
+    val idlePct: Double = 0.0,
 ) {
     /** The lowest point when it is below both the start and the end (else it says nothing new). */
     val socLowShown: Int? get() { val a = socStart ?: return null; val b = socEnd ?: return null; return socLow?.takeIf { it < minOf(a, b) } }
@@ -81,6 +90,8 @@ data class DayReport(
             val out = inDay.filter { it.type != Session.TYPE_CHARGE && it.type != Session.TYPE_STANDBY }
             val standby = inDay.filter { it.type == Session.TYPE_STANDBY }
             val trips = out.filter { it.type == Session.TYPE_TRIP }
+            val discharges = out.filter { it.type == Session.TYPE_DISCHARGE }
+            val offlineDis = discharges.filter { it.b("offline") }
             val charges = inDay.filter { it.type == Session.TYPE_CHARGE }
             fun riding(s: Session): Double {
                 // Reports before 1.7 could hold less moving time than the distance needs
@@ -93,13 +104,30 @@ data class DayReport(
             val socPoints = inDay.flatMap { listOf(socAt(it, max(it.startMs, start)), socAt(it, min(it.endMs, end))) }
             val last = inDay.maxByOrNull { it.endMs }!!
             val low = out.filter { it.d("min_cell_v") > 0 }.minByOrNull { it.d("min_cell_v") }
+
+            val now = System.currentTimeMillis()
+            val windowEnd = min(end, now)
+            val firstEver = sessions.minOfOrNull { it.startMs } ?: start
+            val windowStart = max(start, firstEver)
+            val spanMs = (windowEnd - windowStart).coerceAtLeast(0L)
+            val activeMs = sessions
+                .filter { !it.b("offline") && it.type != Session.TYPE_STANDBY && it.endMs > windowStart && it.startMs < windowEnd }
+                .sumOf { (min(it.endMs, windowEnd) - max(it.startMs, windowStart)).coerceAtLeast(0L) }
+                .coerceAtMost(spanMs)
+            val idleHours = (spanMs - activeMs) / 3_600_000.0
+            val idlePct = 2.5 * (idleHours / 24.0)
+
             return DayReport(start, end, trips, charges,
                 trips.count { begun(it) }, charges.count { begun(it) },
                 withKm.sumOf { it.d("distance_km") * part(it) }, withKm.sumOf { riding(it) * part(it) },
                 trips.sumOf { (it.endMs - it.startMs) / 1000.0 * part(it) }, trips.maxOfOrNull { it.d("max_speed") } ?: 0.0,
                 out.sumOf { it.d("ah") * part(it) }, out.sumOf { it.d("wh") * part(it) },
                 if (ckm >= 0.1) complete.sumOf { it.d("wh") * part(it) } / ckm else null,
-                out.sumOf { (it.i("soc_start") - it.i("soc_end")).coerceAtLeast(0) * part(it) },
+                out.sumOf {
+                    val drop = (it.i("soc_start") - it.i("soc_end")).coerceAtLeast(0).toDouble()
+                    val used = if (it.b("offline") && it.d("raw_drop_ah") > 0.0) drop * (it.d("ah") / it.d("raw_drop_ah")).coerceIn(0.0, 1.0) else drop
+                    used * part(it)
+                },
                 inDay.first().let { socAt(it, max(it.startMs, start)) },
                 inDay.maxByOrNull { it.endMs }!!.let { socAt(it, min(it.endMs, end)) },
                 charges.sumOf { it.d("ah") * part(it) }, charges.sumOf { it.d("wh") * part(it) },
@@ -110,7 +138,11 @@ data class DayReport(
                 Math.round(charges.sumOf { (it.i("soc_end") - it.i("soc_start")).coerceAtLeast(0) * part(it) }).toInt(),
                 trips.sumOf { it.d("regen_ah") * part(it) }, trips.sumOf { it.d("regen_wh") * part(it) },
                 standby.sumOf { it.d("active_s") * part(it) }, standby.sumOf { it.d("wh") * part(it) },
-                socPoints.minOrNull(), last.type == Session.TYPE_CHARGE)
+                socPoints.minOrNull(), last.type == Session.TYPE_CHARGE, discharges,
+                offlineDis.count { begun(it) },
+                offlineDis.sumOf { it.d("ah") * part(it) },
+                offlineDis.sumOf { it.d("wh") * part(it) },
+                idleHours, idlePct)
         }
     }
 }

@@ -69,6 +69,7 @@ class BatteryScreen(
     /** False until this battery's trips were read: a vehicle default shown meanwhile would be a wrong range. */
     private var learnedReady = false
     private var lastRange: com.vanaccess.bms.reports.RangeEstimator.Result? = null
+    private var lastEstRemainAh: Double? = null
 
     fun setup() {
         b.tvDeviceName.text = prefs.selectedDeviceName ?: ctx.getString(R.string.lbl_battery)
@@ -327,6 +328,7 @@ class BatteryScreen(
     private fun observe() {
         val owner = fragment.viewLifecycleOwner
         BleService.connectionState.observe(owner) { updateHeader(); setupBatterySwitcher(); watchSatellites() }
+        BleService.connectionState.observe(owner) { updateHeader(); setupBatterySwitcher(); lastInfo?.let { renderLive(it) } }
         BleService.signalDbm.observe(owner) { updateHeader(); showSignal() }
         BleService.cellStats.observe(owner) { renderCellTrend(it) }
         // Central Live button in the bottom bar
@@ -417,9 +419,9 @@ class BatteryScreen(
         b.tvConnLine.contentDescription = com.vanaccess.bms.text.Bidi.join(ctx.getString(txt), driver,
             dbm?.let { ctx.getString(R.string.info_signal) + " " + ctx.getString(com.vanaccess.bms.ui.Fmt.signal(it).first) }, age)
         b.tvConnLine.setTextColor(col)
-        // Stale data is dimmed until live readings resume
-        b.liveContent.alpha = if (connected || BleService.lastDataMs == 0L) 1f else 0.55f
-        b.tvBmsClock.alpha = if (connected) 1f else 0.4f
+        // Keep the UI bright even while offline / reconnecting
+        b.liveContent.alpha = 1f
+        b.tvBmsClock.alpha = 1f
     }
 
     /** "Last update: 6 min ago" (minutes / hours / days). */
@@ -439,6 +441,8 @@ class BatteryScreen(
     private val handler = android.os.Handler(android.os.Looper.getMainLooper())
     private val ticker = object : Runnable {
         override fun run() { updateHeader(); updateGpsWarning(); watchSatellites(); handler.postDelayed(this, 30_000L) }
+        
+            
     }
 
     // ── Live ─────────────────────────────────────────────────────────────────
@@ -448,20 +452,53 @@ class BatteryScreen(
     private fun temp(c: Double): String =
         if (prefs.temperatureUnit == "F") fmt("%.0f°F", c * 9 / 5 + 32) else fmt("%.0f°C", c)
 
+    private fun formatSoc(v: Double): String =
+        if (v >= 99.95) "100%" else fmt("%.1f%%", v.coerceAtLeast(0.0))
+
     private fun renderLive(info: BmsBasicInfo) {
         val regen = com.vanaccess.bms.reports.SessionRecorder.regen(info.current)
         val charging = info.current > 0.1 && !regen
         val discharging = info.current < -0.1
-        b.gauge.level = info.soc
+
+        val connected = BleService.connectionState.value == BleService.ConnectionState.CONNECTED
+        val baseSoc = info.socPrecise ?: info.soc.toDouble()
+        val elapsedMs = if (!connected && BleService.lastDataMs > 0L)
+            (System.currentTimeMillis() - BleService.lastDataMs).coerceAtLeast(0L) else 0L
+        val offlineEst = elapsedMs >= 60_000L
+        val estCharging = offlineEst && info.current > 0.5 && !regen
+        val capAh = if (info.fullCapacity > 0.0) info.fullCapacity else 30.0
+        val displaySoc = if (offlineEst) {
+            val hoursElapsed = elapsedMs / 3_600_000.0
+            if (estCharging) {
+                (baseSoc + (info.current * hoursElapsed / capAh) * 100.0).coerceIn(0.0, 100.0)
+            } else {
+                (baseSoc - (2.5 * hoursElapsed / 24.0)).coerceIn(0.0, 100.0)
+            }
+        } else {
+            baseSoc
+        }
+        val displaySocInt = Math.round(displaySoc).toInt().coerceIn(0, 100)
+        // Start from the BMS's last actual remaining Ah so disconnecting never causes a 0.2 Ah jump
+        val deltaAh = (displaySoc - baseSoc) / 100.0 * capAh
+        val displayRemainAh = if (offlineEst) {
+            val baseAh = if (info.remainCapacity > 0.0) info.remainCapacity else capAh * baseSoc / 100.0
+            (baseAh + deltaAh).coerceIn(0.0, capAh)
+        } else {
+            info.remainCapacity
+        }
+        lastEstRemainAh = if (offlineEst) displayRemainAh else null
+
+        b.gauge.level = displaySocInt
         b.gauge.charging = charging
-        b.ring.level = info.soc
+        b.ring.level = displaySocInt
         b.ring.charging = charging
-        b.segments.level = info.soc
+        b.segments.level = displaySocInt
         b.segments.current = info.current
-        b.styled.level = info.soc
+        b.styled.level = displaySocInt
         b.styled.current = info.current
-        b.tvSoc.text = com.vanaccess.bms.text.Bidi.ltr("${info.soc}%")
-        b.tvSoc.setTextColor(b.gauge.colorFor(info.soc))
+        val socText = (if (offlineEst) "~" else "") + formatSoc(displaySoc)
+        b.tvSoc.text = com.vanaccess.bms.text.Bidi.ltr(socText)
+        b.tvSoc.setTextColor(b.gauge.colorFor(displaySocInt))
 
         val (stateTxt, stateCol) = when {
             regen -> R.string.st_regen to cGreen
@@ -483,7 +520,15 @@ class BatteryScreen(
         val chargeEta = if (charging) com.vanaccess.bms.reports.ChargePredictor.predict(info.soc, info.fullCapacity, info.current,
             R1.chargeLearn, R1.chargeWatch, info.remainCapacity, if (prefs.knownOvMv > 0) prefs.knownOvMv / 1000.0 else 99.0,
             if (prefs.alarmHighEnabled) prefs.alarmHighSoc else 0) else null
-        b.tvTimeLeft.text = when {
+        b.tvTimeLeft.text = if (offlineEst) {
+            val lastBms = "Dernier BMS : ${formatSoc(baseSoc)}"
+            if (estCharging && displaySoc < 99.95) {
+                val remainH = ((100.0 - displaySoc) / 100.0 * capAh) / info.current
+                "$lastBms\n${com.vanaccess.bms.ui.Fmt.str(ctx, R.string.eta_100, dur(remainH))}"
+            } else {
+                lastBms
+            }
+        } else when {
             // Last minutes before the protection cuts the charge
             chargeEta?.kind == com.vanaccess.bms.reports.ChargePredictor.Kind.CUT_SOON ->
                 if (chargeEta.hours < 2 / 60.0) com.vanaccess.bms.ui.Fmt.str(ctx, R.string.eta_cut_now, chargeEta.cell)
@@ -512,11 +557,12 @@ class BatteryScreen(
         renderVehicleTiles(info)
 
         // Capacity
-        b.progressCapacity.setIndicatorColor(b.gauge.colorFor(info.soc))
-        b.progressCapacity.progress = info.soc
+        b.progressCapacity.setIndicatorColor(b.gauge.colorFor(displaySocInt))
+        b.progressCapacity.progress = displaySocInt
         b.rowsCapacity.removeAllViews()
         if (info.fullCapacity > 0) {
-            row(b.rowsCapacity, ctx.getString(R.string.cap_remaining), fmt("%.1f Ah", info.remainCapacity))
+            val remainTxt = (if (offlineEst) "~" else "") + fmt("%.1f Ah", displayRemainAh)
+            row(b.rowsCapacity, ctx.getString(R.string.cap_remaining), remainTxt)
             row(b.rowsCapacity, ctx.getString(R.string.cap_full), fmt("%.1f Ah", info.fullCapacity))
         }
         row(b.rowsCapacity, ctx.getString(R.string.cap_cycles), "${info.cycleCount}")
@@ -601,7 +647,7 @@ class BatteryScreen(
         val v = prefs.vehicle
         if (!v.mobile) return
         val cells = prefs.bmsCellCount.takeIf { it > 0 } ?: lastCells.size
-        val remainAh = if (info.remainCapacity > 0) info.remainCapacity else info.soc / 100.0 * info.fullCapacity
+        val remainAh = lastEstRemainAh ?: if (info.remainCapacity > 0) info.remainCapacity else info.soc / 100.0 * info.fullCapacity
         val r = if (!learnedReady && prefs.consumptionWhKm <= 0) null else com.vanaccess.bms.reports.RangeEstimator.estimate(
             remainAh, info.fullCapacity, info.packVoltage, cells, com.vanaccess.bms.reports.BatteryModel.nominalCell(prefs.chemistry),
             prefs.consumptionWhKm.toDouble(), learned, v.defaultWhPerKm, info.temperatures.minOrNull())
